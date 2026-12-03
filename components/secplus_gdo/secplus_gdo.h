@@ -129,6 +129,9 @@ namespace secplus_gdo {
         void set_rolling_code(uint32_t num);
 
         bool is_sync_state() const { return this->status_.synced; }
+        bool has_opener_connection(const gdo_status_t &status) const {
+            return status.synced || (status.door != GDO_DOOR_STATE_UNKNOWN && !this->diagnostic_status_expired_);
+        }
         uint32_t next_rolling_code_search_value(uint32_t fallback, bool *advanced = nullptr);
         void schedule_diagnostic_data_resync();
         void reset_diagnostic_resync_state();
@@ -136,13 +139,14 @@ namespace secplus_gdo {
 
     protected:
         void handle_gdo_event_(const gdo_status_t &status, gdo_cb_event_t event);
+        void observe_door_state_(const gdo_status_t &status);
         bool republish_status_();
         void reset_event_queue_();
         esp_err_t init_driver_();
         void remember_rolling_code_(uint32_t num);
         void release_uart_tx_pin_to_safe_state_();
-        void schedule_diagnostic_driver_restart_();
-        void restart_driver_for_diagnostic_sync_();
+        void retry_diagnostic_data_();
+        void arm_diagnostic_status_expiry_();
         void sync_toggle_only_();
         void start_if_ready_();
 
@@ -184,8 +188,9 @@ namespace secplus_gdo {
         bool              button_triggered_{false};
         bool              has_last_known_rolling_code_{false};
         bool              has_rolling_code_search_value_{false};
-        bool              diagnostic_driver_restart_pending_{false};
-        uint8_t           diagnostic_driver_restart_attempt_count_{0};
+        bool              diagnostic_retry_pending_{false};
+        bool              diagnostic_status_expired_{false};
+        uint8_t           diagnostic_retry_count_{0};
         uint8_t           rolling_code_anchor_retries_remaining_{0};
         uint32_t          last_known_rolling_code_{0};
         uint32_t          rolling_code_search_value_{0};

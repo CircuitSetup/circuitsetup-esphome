@@ -31,7 +31,7 @@ using gdo_motor_state_t = int;
 constexpr int ESP_OK = 0, GDO_PROTOCOL_SEC_PLUS_V2 = 2, GDO_PROTOCOL_MAX = 4;
 constexpr int GDO_CB_EVENT_SYNCED = 0, GDO_CB_EVENT_LIGHT = 1;
 constexpr int GDO_CB_EVENT_OPEN_DURATION_MEASUREMENT = 2, GDO_CB_EVENT_CLOSE_DURATION_MEASUREMENT = 3;
-constexpr int GDO_CB_EVENT_MOTOR = 4;
+constexpr int GDO_CB_EVENT_MOTOR = 4, GDO_CB_EVENT_DOOR_POSITION = 5;
 constexpr int GDO_DOOR_STATE_UNKNOWN = 0, GDO_MOTOR_STATE_ON = 1, GDO_MOTOR_STATE_OFF = 0,
               GDO_BUTTON_STATE_PRESSED = 1;
 struct gdo_paired_device_t { uint8_t total_all = 0; };
@@ -65,7 +65,7 @@ COMPONENT = r"""
 class GDOComponent {
 public:
     gdo_status_t status_;
-    bool initialized_ = false, enabled = true, pending_wake = false;
+    bool initialized_ = false, started_ = false, enabled = true, pending_wake = false;
     int defer_calls = 0, sync_events = 0, button_actions = 0;
     bool button_triggered_ = false, cover_triggered_ = false;
     std::vector<std::function<void()>> deferred;
@@ -81,6 +81,7 @@ public:
     void defer_gdo_event(const gdo_status_t &, gdo_cb_event_t);
     void handle_gdo_event_(const gdo_status_t &, gdo_cb_event_t);
     bool republish_status_();
+    void observe_door_state_(const gdo_status_t &);
     void reset_event_queue_();
     void defer(std::function<void()> fn) { ++defer_calls; deferred.push_back(fn); }
     void enable_loop_soon_any_context() { pending_wake = true; }
@@ -96,9 +97,15 @@ public:
     void sync_toggle_only_() {}
     void start_if_ready_() {}
     void set_timeout(const char *, uint32_t, std::function<void()>) {}
+    void set_interval(const char *, uint32_t, std::function<void()>) {}
     void reset_diagnostic_resync_state() {}
+    void arm_diagnostic_status_expiry_() { diagnostic_status_expired_ = false; }
+    uint8_t diagnostic_retry_count_ = 0;
+    bool diagnostic_status_expired_ = false;
+    bool is_sync_state() const { return status_.synced; }
+    // CONNECTION_CHECK
     void set_protocol_state(int value) { states["protocol"] = value; }
-    void set_sync_state(bool value) { states["sync"] = value; }
+    void set_sync_state(bool value) { status_.synced = value; states["sync"] = value; }
     void set_client_id(uint32_t value) { states["client"] = value; }
     void set_rolling_code(uint32_t value) { states["rolling"] = value; }
     void set_door_state(int value, float pos) { states["door"] = value; states["position"] = pos; }
@@ -152,6 +159,16 @@ int main(int argc, char **argv) {
         // Released slots must be reusable, rather than exhausting a lifetime quota.
         for (int i = 0; i < 100; ++i) { enqueue(gdo, status); gdo.pump(); }
         assert(gdo.seen.size() == 103);
+    } else if (scenario == "partial_door_refresh") {
+        gdo.diagnostic_retry_count_ = 1;
+        gdo.diagnostic_status_expired_ = true;
+        gdo.status_.door = 1;
+        driver.door = 2;
+        assert(gdo.republish_status_());
+        assert(gdo.is_sync_state() && gdo.status_.door == driver.door);
+        gdo.diagnostic_status_expired_ = true;
+        assert(gdo.republish_status_());
+        assert(!gdo.is_sync_state());
     } else if (scenario == "wake") {
         auto status = driver;
         gdo.enabled = true;
@@ -164,7 +181,7 @@ int main(int argc, char **argv) {
         auto status = driver;
         for (int i = 0; i < 80; ++i) { status.rolling_code = i; enqueue(gdo, status); }
         if (scenario == "sync" || scenario == "sync_read_error") enqueue(gdo, status, GDO_CB_EVENT_SYNCED);
-        driver.synced = scenario != "accepted";
+        driver.synced = scenario != "partial";
         driver.door = 2; driver.door_position = 10000;
         driver.client_id = 123; driver.rolling_code = 500;
         driver.light = driver.lock = driver.obstruction = driver.motion = 1;
@@ -225,7 +242,11 @@ int main(int argc, char **argv) {
             assert(gdo.seen.back() == 500);
         } else {
             assert(gdo.states["sync"] == 1);
-            assert(gdo.states["client"] == 123 && gdo.states["rolling"] == 500);
+            if (driver.synced) {
+                assert(gdo.states["client"] == 123 && gdo.states["rolling"] == 500);
+            } else {
+                assert(!gdo.states.count("client") && !gdo.states.count("rolling"));
+            }
         }
         assert(gdo.states["door"] == 2 && gdo.states["position"] == 0);
         for (const char *name : {"light", "lock", "obstruction", "motion", "battery", "learn"})
@@ -262,10 +283,12 @@ class EventQueueTests(unittest.TestCase):
         declarations = header[header.index("    struct GDOEvent"):header.index("    class GDOComponent")]
         members = header[header.index("        GDOEvent event_slots_"):header.index("        gdo_status_t      status_")]
         harness = STUBS + declarations + COMPONENT + members + "};\n"
+        harness = harness.replace("// CONNECTION_CHECK", method(header, "bool has_opener_connection("))
         harness += "void process_gdo_event(const gdo_status_t *, gdo_cb_event_t, GDOComponent *);\n"
         harness += method(source, "static void gdo_event_handler(")
         harness += PROCESS
-        for name in ("defer_gdo_event", "setup", "handle_gdo_event_", "republish_status_", "loop", "set_motor_state", "reset_event_queue_"):
+        for name in ("defer_gdo_event", "setup", "handle_gdo_event_", "observe_door_state_", "republish_status_", "loop",
+                     "set_motor_state", "reset_event_queue_"):
             harness += method(source, f"GDOComponent::{name}(")
         harness += CASES
         cpp = Path(cls.temp.name) / "events.cpp"
@@ -283,8 +306,8 @@ class EventQueueTests(unittest.TestCase):
     def test_overflow_refreshes_latched_states_without_replaying_actions(self):
         subprocess.run([str(self.executable), "overflow"], check=True)
 
-    def test_overflow_preserves_accepted_rolling_code_sync(self):
-        subprocess.run([str(self.executable), "accepted"], check=True)
+    def test_partial_status_after_overflow_does_not_save_an_unconfirmed_counter(self):
+        subprocess.run([str(self.executable), "partial"], check=True)
 
     def test_dropped_sync_event_still_runs_sync_recovery(self):
         subprocess.run([str(self.executable), "sync"], check=True)
@@ -314,6 +337,9 @@ class EventQueueTests(unittest.TestCase):
 
     def test_overflow_does_not_persist_a_tentative_auto_protocol(self):
         subprocess.run([str(self.executable), "auto_probe"], check=True)
+
+    def test_overflow_renews_partial_connection_only_on_a_door_state_change(self):
+        subprocess.run([str(self.executable), "partial_door_refresh"], check=True)
 
 
 if __name__ == "__main__":
