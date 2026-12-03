@@ -228,6 +228,7 @@ All available substitutions are listed in [the full Security+ configuration](cir
 | Phone connects to the hotspot but no setup page opens | Stay connected even if the phone reports no internet, then open `http://192.168.4.1/` manually. |
 | Home Assistant does not discover the GDO | Confirm it joined Wi-Fi and is reachable from Home Assistant. Add the ESPHome integration manually using the device's IP address. |
 | Device is online but **Synced** is off or the door does not respond | With power disconnected, check the red/signal and white/GND connections to the wall-control terminals. Confirm that Security+ firmware is installed. Start with protocol `auto` and inspect the logs if synchronization still fails. |
+| Security+ reports the door position while diagnostics are incomplete | Leave the controller running. It retries missing openings or paired-device counts on the existing driver. After a minute without full sync or a change in door state, **Synced** turns off. If the last report still shows motion, retries wait for the door and motor to report that they are stationary. |
 | Closing is delayed | The default 5-second audible and visual warning runs before a close command. |
 | Partial opening is inaccurate | Use **Reset door timings**, then run an uninterrupted full open-and-close cycle. |
 | Temperature, motion, battery, or other readings are missing | Temperature/humidity come from the onboard sensor; check logs for sensor errors. Motion, battery, and other opener diagnostics depend on the attached opener and wall panel. |

@@ -29,34 +29,32 @@ namespace secplus_gdo {
 
     constexpr char TAG[] = "secplus_gdo";
     constexpr uint8_t ROLLING_CODE_ANCHOR_RETRIES = 3;
-    constexpr uint8_t MAX_DIAGNOSTIC_DRIVER_RESTARTS = 3;
+    constexpr uint8_t FAST_DIAGNOSTIC_RETRIES = 3;
+    constexpr uint32_t DIAGNOSTIC_RETRY_DELAY_MS = 1000;
+    constexpr uint32_t DIAGNOSTIC_COOLDOWN_MS = 60000;
 
     static void process_gdo_event(const gdo_status_t *status, gdo_cb_event_t event, GDOComponent *gdo) {
         switch (event) {
         case GDO_CB_EVENT_SYNCED: {
             const bool has_opener_status = status->door != GDO_DOOR_STATE_UNKNOWN;
-            const bool rolling_code_accepted = has_opener_status;
-            bool effective_synced = status->synced || rolling_code_accepted;
+            const bool effective_synced = gdo->has_opener_connection(*status);
             ESP_LOGI(TAG, "Synced: %s, gdolib diagnostic sync: %s, protocol: %s",
                      effective_synced ? "true" : "false", status->synced ? "complete" : "incomplete",
                      gdo_protocol_type_to_string(status->protocol));
-            if (status->synced) {
+            if (status->synced || !has_opener_status) {
                 gdo->reset_diagnostic_resync_state();
             }
             if (status->protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
                 ESP_LOGI(TAG, "Client ID: %" PRIu32 ", Rolling code: %" PRIu32, status->client_id, status->rolling_code);
-                if (status->synced || has_opener_status) {
-                    // Save the last rolling code value proven by the opener for use on reboot.
+                if (status->synced) {
+                    // A cached door state alone cannot confirm that an outgoing diagnostic request was received.
                     gdo->set_client_id(status->client_id);
                     gdo->set_rolling_code(status->rolling_code);
                 }
             }
 
             if (!status->synced) {
-                if (rolling_code_accepted) {
-                    ESP_LOGI(TAG,
-                             "Rolling code accepted; opener status received before full diagnostic sync completed, not "
-                             "advancing rolling code; restarting gdolib driver to retry diagnostic data sync");
+                if (has_opener_status) {
                     gdo->schedule_diagnostic_data_resync();
                 } else {
                     bool rolling_code_search_advanced = false;
@@ -186,7 +184,23 @@ namespace secplus_gdo {
         if (status.protocol > 0 && status.protocol < GDO_PROTOCOL_MAX) {
             this->status_.protocol = status.protocol;
         }
+        if (event == GDO_CB_EVENT_DOOR_POSITION) {
+            this->observe_door_state_(status);
+        }
         process_gdo_event(&status, event, this);
+    }
+
+    void GDOComponent::observe_door_state_(const gdo_status_t &status) {
+        // A changed door state comes from the opener. Timed position estimates keep the same state.
+        if (this->status_.door != status.door) {
+            this->status_.door = status.door;
+            if (!status.synced && this->diagnostic_retry_count_ != 0 && status.door != GDO_DOOR_STATE_UNKNOWN) {
+                this->arm_diagnostic_status_expiry_();
+                if (!this->is_sync_state()) {
+                    this->set_sync_state(true);
+                }
+            }
+        }
     }
 
     void GDOComponent::loop() {
@@ -234,12 +248,13 @@ namespace secplus_gdo {
                 this->set_protocol_state(status.protocol);
             }
         }
+        this->observe_door_state_(status);
         if (sync_event_dropped) {
             this->handle_gdo_event_(status, GDO_CB_EVENT_SYNCED);
         } else {
-            const bool effective_synced = status.synced || status.door != GDO_DOOR_STATE_UNKNOWN;
+            const bool effective_synced = this->has_opener_connection(status);
             this->set_sync_state(effective_synced);
-            if (effective_synced && status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+            if (status.synced && status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
                 this->set_client_id(status.client_id);
                 this->set_rolling_code(status.rolling_code);
             }
@@ -577,6 +592,17 @@ namespace secplus_gdo {
                          status.synced ? "complete" : "incomplete", status.client_id, status.rolling_code);
             }
         });
+        this->set_interval("rolling_code_checkpoint", 5 * 60 * 1000, [this]() {
+            if (!this->initialized_ || !this->started_) {
+                return;
+            }
+            gdo_status_t status{};
+            if (gdo_get_status(&status) == ESP_OK && status.synced &&
+                status.protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+                // GDONumber skips unchanged counters and ESPHome batches flash writes.
+                this->set_rolling_code(status.rolling_code);
+            }
+        });
     }
 
     void GDOComponent::dump_config() {
@@ -594,6 +620,7 @@ namespace secplus_gdo {
     }
 
     void GDOComponent::on_shutdown() {
+        this->reset_diagnostic_resync_state();
         if (!this->initialized_) {
             return;
         }
@@ -648,140 +675,83 @@ namespace secplus_gdo {
     }
 
     void GDOComponent::schedule_diagnostic_data_resync() {
-        if (!this->initialized_ || !this->started_) {
-            ESP_LOGD(TAG, "Skipping diagnostic data resync because secplus GDO is not started");
+        if (!this->started_ || this->diagnostic_retry_pending_) {
             return;
         }
 
-        ESP_LOGW(TAG, "Diagnostic sync incomplete after accepted rolling code; restarting gdolib driver to retry data sync");
-        this->schedule_diagnostic_driver_restart_();
+        if (this->diagnostic_retry_count_ == 0) {
+            ESP_LOGI(TAG, "Opener status received, retrying incomplete diagnostics on the current connection");
+            this->arm_diagnostic_status_expiry_();
+        }
+
+        const bool fast_retry = this->diagnostic_retry_count_ < FAST_DIAGNOSTIC_RETRIES;
+        if (fast_retry) {
+            ++this->diagnostic_retry_count_;
+        }
+        this->diagnostic_retry_pending_ = true;
+        this->set_timeout("diagnostic_retry", fast_retry ? DIAGNOSTIC_RETRY_DELAY_MS : DIAGNOSTIC_COOLDOWN_MS,
+                          [this]() { this->retry_diagnostic_data_(); });
     }
 
-    void GDOComponent::schedule_diagnostic_driver_restart_() {
-        if (this->diagnostic_driver_restart_pending_) {
-            ESP_LOGD(TAG, "Diagnostic data resync already has a gdolib driver restart pending");
-            return;
-        }
-
-        if (this->diagnostic_driver_restart_attempt_count_ >= MAX_DIAGNOSTIC_DRIVER_RESTARTS) {
-            ESP_LOGW(TAG,
-                     "Diagnostic sync still incomplete after %" PRIu8
-                     " gdolib driver restart attempts; waiting for external sync request",
-                     this->diagnostic_driver_restart_attempt_count_);
-            return;
-        }
-
-        this->diagnostic_driver_restart_pending_ = true;
-        this->set_timeout("diagnostic_driver_restart", 1000,
-                          [this]() { this->restart_driver_for_diagnostic_sync_(); });
-    }
-
-    void GDOComponent::restart_driver_for_diagnostic_sync_() {
-        this->diagnostic_driver_restart_pending_ = false;
-
-        if (!this->initialized_) {
-            ESP_LOGD(TAG, "Skipping gdolib driver restart because secplus GDO is not initialized");
-            return;
-        }
-
+    void GDOComponent::retry_diagnostic_data_() {
+        this->diagnostic_retry_pending_ = false;
         gdo_status_t status{};
-        const auto status_err = gdo_get_status(&status);
-        if (status_err != ESP_OK) {
-            ESP_LOGW(TAG, "Skipping gdolib driver restart because status could not be read: %s",
-                     esp_err_to_name(status_err));
+        if (!this->started_ || gdo_get_status(&status) != ESP_OK || status.synced ||
+            status.door == GDO_DOOR_STATE_UNKNOWN) {
             return;
         }
 
-        // Failed AUTO diagnostic sync clears gdolib's protocol; retain the protocol actually seen in callbacks.
-        const auto protocol = status.protocol == 0 ? this->status_.protocol : status.protocol;
-        if (protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
-            ESP_LOGW(TAG, "Skipping gdolib driver restart for diagnostic sync on protocol: %s",
-                     gdo_protocol_type_to_string(status.protocol));
+        if (status.protocol == 0) {
+            // Failed AUTO sync clears the protocol. Only a decoded V2 STATUS populates the learn state.
+            if (this->status_.protocol != GDO_PROTOCOL_SEC_PLUS_V2 && status.learn == GDO_LEARN_STATE_MAX) {
+                this->schedule_diagnostic_data_resync();
+                return;
+            }
+            const auto err = gdo_set_protocol(GDO_PROTOCOL_SEC_PLUS_V2);
+            if (err != ESP_OK) {
+                ESP_LOGW(TAG, "Could not restore the detected Security+ 2.0 protocol: %s", esp_err_to_name(err));
+                this->schedule_diagnostic_data_resync();
+                return;
+            }
+        } else if (status.protocol != GDO_PROTOCOL_SEC_PLUS_V2) {
             return;
         }
 
         if (status.door == GDO_DOOR_STATE_OPENING || status.door == GDO_DOOR_STATE_CLOSING ||
             status.motor == GDO_MOTOR_STATE_ON) {
-            // Driver teardown invalidates the scheduled STOP for a partial-position move.
-            this->schedule_diagnostic_driver_restart_();
+            // gdolib flushes its UART event queue when a sync task starts.
+            this->diagnostic_retry_pending_ = true;
+            this->set_timeout("diagnostic_retry", DIAGNOSTIC_RETRY_DELAY_MS,
+                              [this]() { this->retry_diagnostic_data_(); });
             return;
         }
 
-        const auto client_id = status.client_id;
-        const auto rolling_code = status.rolling_code;
-        ++this->diagnostic_driver_restart_attempt_count_;
-        ESP_LOGW(TAG,
-                 "Restarting gdolib driver for diagnostic sync attempt %" PRIu8
-                 "/%" PRIu8 " with Client ID: %" PRIu32 ", Rolling code: %" PRIu32,
-                 this->diagnostic_driver_restart_attempt_count_, MAX_DIAGNOSTIC_DRIVER_RESTARTS, client_id,
-                 rolling_code);
-
-        const auto deinit_err = gdo_deinit();
-        if (deinit_err != ESP_OK) {
-            ESP_LOGW(TAG, "Failed to deinitialize secplus GDO for diagnostic sync restart: %s",
-                     esp_err_to_name(deinit_err));
-            return;
+        const auto err = gdo_sync();
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "Could not start diagnostic retry: %s", esp_err_to_name(err));
+            this->schedule_diagnostic_data_resync();
         }
+    }
 
-        this->release_uart_tx_pin_to_safe_state_();
-        this->initialized_ = false;
-        this->started_ = false;
-        this->reset_event_queue_();
-
-        const auto init_err = this->init_driver_();
-        if (init_err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to reinitialize secplus GDO for diagnostic sync restart: %s",
-                     esp_err_to_name(init_err));
-            this->release_uart_tx_pin_to_safe_state_();
-            this->mark_failed();
-            return;
-        }
-
-        const auto protocol_err = gdo_set_protocol(GDO_PROTOCOL_SEC_PLUS_V2);
-        if (protocol_err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to restore Security+ 2.0 protocol after gdolib driver restart: %s",
-                     esp_err_to_name(protocol_err));
-            return;
-        }
-
-        const auto client_id_err = gdo_set_client_id(client_id);
-        if (client_id_err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to restore Client ID after gdolib driver restart: %s",
-                     esp_err_to_name(client_id_err));
-            return;
-        }
-
-        const auto rolling_code_err = gdo_set_rolling_code(rolling_code);
-        if (rolling_code_err != ESP_OK) {
-            ESP_LOGE(TAG, "Failed to restore rolling code after gdolib driver restart: %s",
-                     esp_err_to_name(rolling_code_err));
-            return;
-        }
-
-        if (status.open_ms != 0) {
-            const auto err = gdo_set_open_duration(status.open_ms);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to restore open duration after gdolib driver restart: %s", esp_err_to_name(err));
-                return;
+    void GDOComponent::arm_diagnostic_status_expiry_() {
+        this->diagnostic_status_expired_ = false;
+        this->set_timeout("diagnostic_status_expiry", DIAGNOSTIC_COOLDOWN_MS, [this]() {
+            gdo_status_t status{};
+            if (this->started_ && gdo_get_status(&status) == ESP_OK && !status.synced) {
+                // gdolib's normal heartbeat only runs after full sync. Cached door state can outlive the link.
+                this->diagnostic_status_expired_ = true;
+                this->set_sync_state(false);
+                ESP_LOGW(TAG, "Opener connection unconfirmed. Diagnostic retries wait for a stationary door.");
             }
-        }
-        if (status.close_ms != 0) {
-            const auto err = gdo_set_close_duration(status.close_ms);
-            if (err != ESP_OK) {
-                ESP_LOGE(TAG, "Failed to restore close duration after gdolib driver restart: %s", esp_err_to_name(err));
-                return;
-            }
-        }
-
-        this->remember_rolling_code_(rolling_code);
-        this->sync_toggle_only_();
-        this->start_if_ready_();
+        });
     }
 
     void GDOComponent::reset_diagnostic_resync_state() {
-        this->cancel_timeout("diagnostic_driver_restart");
-        this->diagnostic_driver_restart_pending_ = false;
-        this->diagnostic_driver_restart_attempt_count_ = 0;
+        this->cancel_timeout("diagnostic_retry");
+        this->cancel_timeout("diagnostic_status_expiry");
+        this->diagnostic_retry_pending_ = false;
+        this->diagnostic_status_expired_ = false;
+        this->diagnostic_retry_count_ = 0;
     }
 
     void GDOComponent::set_rolling_code(uint32_t num) {
