@@ -6,6 +6,8 @@ binary_sensor:
     id: garage_door_input
     name: Wired Sensor
     platform: gpio   
+    # Initialize readiness only after the first debounced reading, including stationary boots.
+    trigger_on_initial_state: true
     filters:
       - delayed_on_off: $sensor_debounce_time
     on_state:

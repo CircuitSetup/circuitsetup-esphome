@@ -41,14 +41,9 @@ namespace secplus_gdo {
         void set_initial_option(const std::string &initial_option) { this->initial_option_ = initial_option; }
 
         void update_state(gdo_protocol_type_t protocol) {
-            if (this->has_index(protocol)) {
-                std::string value = this->at(protocol).value();
-                if (this->has_state() && value != this->current_option()) {
-                    const auto index = static_cast<size_t>(protocol);
-                    this->pref_.save(&index);
-                }
-
-                this->publish_state(value);
+            if (this->detected_protocol_ != protocol) {
+                this->detected_protocol_ = protocol;
+                ESP_LOGI(TAG, "Detected protocol: %s", gdo_protocol_type_to_string(protocol));
             }
         }
 
@@ -67,7 +62,8 @@ namespace secplus_gdo {
             gdo_protocol_type_t protocol = static_cast<gdo_protocol_type_t>(idx.value());
             const auto err = gdo_set_protocol(protocol);
             const bool unchanged = this->has_state() && value == this->current_option();
-            if (err != ESP_OK && !(unchanged && err == ESP_ERR_INVALID_STATE)) {
+            if (err != ESP_OK && !(save_preference && err == ESP_ERR_INVALID_STATE) &&
+                !(unchanged && err == ESP_ERR_INVALID_STATE)) {
                 ESP_LOGE(TAG, "Failed to set protocol to %s: %s", value.c_str(), esp_err_to_name(err));
                 return;
             }
@@ -78,8 +74,12 @@ namespace secplus_gdo {
             }
 
             this->publish_state(value);
+            if (save_preference && err == ESP_ERR_INVALID_STATE && !unchanged) {
+                ESP_LOGW(TAG, "Protocol preference saved; restart the device to apply %s", value.c_str());
+            }
         }
 
+        gdo_protocol_type_t detected_protocol_{};
         std::string initial_option_;
         ESPPreferenceObject pref_;
         static constexpr const char *TAG = "gdo.select";

@@ -40,6 +40,7 @@ class GDOLight : public light::LightOutput, public Component {
         void write_state(light::LightState *state) override {
             if (!this->synced_) {
                 ESP_LOGW(TAG, "Ignoring light command while opener is not synced");
+                this->set_state(this->light_state_);
                 return;
             }
 
@@ -53,11 +54,12 @@ class GDOLight : public light::LightOutput, public Component {
             const auto err = binary ? gdo_light_on() : gdo_light_off();
             if (err != ESP_OK) {
                 ESP_LOGE(TAG, "Failed to send light command: %s", esp_err_to_name(err));
+                this->set_state(this->light_state_);
             }
         }
 
         void set_state(gdo_light_state_t state) {
-            if (state == this->light_state_) {
+            if (state == GDO_LIGHT_STATE_MAX) {
                 return;
             }
 

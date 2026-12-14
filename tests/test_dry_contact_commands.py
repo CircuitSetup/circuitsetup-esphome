@@ -1,6 +1,6 @@
 """Dry-contact regression harness: actual ESPHome automation classes, YAML actions.
 
-Hardware, cover publication, and clock are substituted. Run with ESPHome 2026.8.1.
+Hardware, cover publication, and clock are substituted. Run with supported stable ESPHome or the current beta.
 """
 from pathlib import Path
 import subprocess
@@ -37,6 +37,9 @@ def cpp_class(name):
 
 source = r'''
 #include <algorithm>
+#include <span>
+#include <cmath>
+#define ESPHOME_DEBUG_ASSERT(x) assert(x)
 #include <array>
 #include <cassert>
 #include <cstring>
@@ -77,12 +80,12 @@ struct ESPPreferenceObject {
 };
 struct Preferences {
   std::map<uint32_t, std::vector<uint8_t>> saved, pending;
-  bool fail=false, fail_save=false;
+  bool fail=false, fail_save=false; unsigned fail_sync_count=0, fail_save_count=0; bool fail_after_write=false;
   template<class T> ESPPreferenceObject make_preference(uint32_t key) { return {key}; }
   bool sync() {
-    if(fail) { pending.clear(); return false; }
+    if(fail || fail_sync_count) { if(fail_sync_count) --fail_sync_count; pending.clear(); return false; }
     for(auto &[key, bytes] : pending) saved[key]=bytes;
-    pending.clear(); return true;
+    pending.clear(); if(fail_after_write) { fail_save=true; return false; } return true;
   }
 } preferences;
 Preferences *global_preferences=&preferences;
@@ -92,7 +95,7 @@ template<class T> bool ESPPreferenceObject::load(T *value) {
   memcpy(value,it->second.data(),sizeof(T)); return true;
 }
 template<class T> bool ESPPreferenceObject::save(const T *value) {
-  if(preferences.fail_save) return false;
+  if(preferences.fail_save || preferences.fail_save_count) { if(preferences.fail_save_count) --preferences.fail_save_count; return false; }
   auto *p=reinterpret_cast<const uint8_t *>(value);
   preferences.pending[key]=std::vector<uint8_t>(p,p+sizeof(T)); return true;
 }
@@ -132,11 +135,17 @@ template<class T, class... Ts> struct Value { std::function<T(Ts...)> f; T value
 automation_start = automation.index("template<typename... Ts> class Condition")
 if "using stored_trigger_arg_t" in automation:
     automation_start = automation.rfind("template<typename T>", 0, automation.index("using stored_trigger_arg_t"))
-source += automation[automation_start:]
+source += automation[automation_start:automation.index("/// Triggers each automation")] + "\n}\n" if "/// Triggers each automation" in automation else automation[automation_start:]
+if (EP / "core/chain.h").exists():
+    source = '#include "' + str(EP / "core/chain.h") + '"\n' + source
+    source = source.replace("struct Scheduler {", "struct Scheduler { static const void *name_key(const void *key) {return key;}")
+    source = source.replace("NameType, const char *key, int, uint32_t delay", "NameType, const void *key, uint32_t delay")
+    source = source.replace("std::function<void()> fn, bool skip_cancel, void *)", "std::function<void()> fn, bool skip_cancel)")
 source += "namespace esphome {\n"
 for name in ("LambdaCondition", "NotCondition", "DelayAction", "LambdaAction", "ContinuationAction"):
-    source += cpp_class(name)
-start = base.index("template<bool Enabled, typename... Ts> struct OptionalContinuation")
+    if "class " + name in base:
+        source += cpp_class(name)
+start = base.index("template<bool Enabled, typename... Ts> struct OptionalContinuation" if "struct OptionalContinuation" in base else "template<bool HasElse, typename... Ts> class IfAction")
 end = base.index("template<typename... Ts> class WhileAction :", start)
 source += base[start:end]
 source += 'namespace script { struct ScriptLogger { void esp_logw_(int,const char*,const char*) {} void esp_logd_(int,const char*,const char*) {} };\n'
@@ -154,7 +163,7 @@ struct CoverCall {
   void set_command_close() { position=COVER_CLOSED; }
   void set_command_stop() { stop=true; }
   void perform() { perform_callback(*this); }
-  bool get_stop() const { return stop; }
+  bool get_stop() const { return stop; } bool get_stop_tilt() const { return false; }
   auto get_toggle() const { return toggle; }
   auto get_position() const { return position; }
   auto get_tilt() const { return tilt; }
@@ -165,7 +174,7 @@ using namespace cover;
 struct TemplateCover {
   float position=COVER_OPEN, tilt=0;
   CoverOperation current_operation=COVER_OPERATION_IDLE;
-  Trigger<> open_trigger_, close_trigger_, stop_trigger_, toggle_trigger_;
+  Trigger<> open_trigger_, close_trigger_, stop_trigger_, toggle_trigger_, stop_tilt_trigger_;
   Trigger<float> position_trigger_, tilt_trigger_;
   Trigger<> *prev_command_trigger_=nullptr;
   bool optimistic_=false;
@@ -336,6 +345,36 @@ void reset_clock(bool erase_preferences=true) {
 }
 int main(int argc, char **argv) {
   const int scenario = std::stoi(argv[1]);
+
+  if (scenario == 43) {
+    reset_clock(); Fixture f(false); f.sensor(false); f.calibrate();
+    App.scheduler.advance(1000); f.sensor(true); App.scheduler.advance(13000); f.calibrate();
+    App.scheduler.advance(17000); preferences.fail_after_write=true; f.sensor(false);
+    assert(!f.calibrated() && f.calibration_phase()==-2);
+    assert(f.calibration_status().find("saved calibration may return after restart") != std::string::npos);
+    preferences.fail_after_write=preferences.fail_save=false;
+    reset_clock(false); Fixture restored(false); restored.sensor(false); assert(restored.calibrated());
+    std::cout << "PASS: partial commit and failed rollback reports uncertain reboot lockout\n";
+  }
+  if (scenario == 39 || scenario == 40) {
+    reset_clock(); Fixture f; f.sensor(false);
+    if(scenario==39) preferences.fail_sync_count=1; else preferences.fail_save_count=1;
+    f.calibrate(); assert(f.pulses.size()==1 && !f.calibrated());
+    reset_clock(false); Fixture restored(false); restored.sensor(false);
+    assert(!restored.calibrated()); restored.command("OPEN"); assert(restored.pulses.empty());
+    std::cout << "PASS: transient invalidation failure retries before motion and reboot stays locked\n";
+  }
+  if (scenario == 41 || scenario == 42) {
+    reset_clock(); Fixture f; f.sensor(false);
+    if(scenario==41) preferences.fail=true; else preferences.fail_save=true;
+    f.calibrate(); assert(f.pulses.empty() && !f.calibrated());
+    assert(f.calibration_status().find("saved calibration may return after restart") != std::string::npos);
+    preferences.fail=preferences.fail_save=false;
+    reset_clock(false); Fixture restored(false); restored.sensor(false);
+    assert(restored.calibrated());
+    std::cout << "PASS: total invalidation failure reports surviving durable old calibration\n";
+  }
+
   if (scenario == 1) {
     reset_clock(); Fixture f; f.sensor(false); f.command("OPEN");
     assert(f.pulses.size()==1 && f.garage_door.current_operation==COVER_OPERATION_OPENING);
@@ -562,7 +601,7 @@ int main(int argc, char **argv) {
   }
   if (scenario == 27) {
     reset_clock(); Fixture f; f.sensor(false); preferences.fail=true; f.calibrate();
-    assert(f.pulses.empty() && !f.calibrated() && f.calibration_phase()==-1);
+    assert(f.pulses.empty() && !f.calibrated() && f.calibration_phase()==-2);
     f.command("OPEN"); f.command("CLOSE"); f.command("TOGGLE"); assert(f.pulses.empty());
     std::cout << "PASS: a storage failure at calibration start prevents all movement\n";
   }
@@ -570,7 +609,7 @@ int main(int argc, char **argv) {
     reset_clock(); Fixture f(false); f.sensor(false); f.calibrate();
     App.scheduler.advance(1000); f.sensor(true); App.scheduler.advance(13000); f.calibrate();
     App.scheduler.advance(17000); preferences.fail=true; f.sensor(false);
-    assert(!f.calibrated() && f.calibration_phase()==-1);
+    assert(!f.calibrated() && f.calibration_phase()==-2);
     f.command("OPEN"); App.scheduler.advance(1000); assert(f.pulses.size()==2);
     std::cout << "PASS: failure to save the complete measurement leaves normal controls blocked\n";
   }
@@ -676,7 +715,7 @@ with tempfile.TemporaryDirectory() as directory:
     cpp.write_text(source)
     subprocess.run(["g++", "-std=c++20", "-O0", str(cpp), "-o", str(exe)], check=True)
     failures = []
-    for scenario in range(1, 39):
+    for scenario in range(1, 44):
         result = subprocess.run([str(exe), str(scenario)])
         if result.returncode:
             failures.append(scenario)

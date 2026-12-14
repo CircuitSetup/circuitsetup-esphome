@@ -32,7 +32,7 @@ SECPLUS_GDO = secplus_gdo_ns.class_("GDOComponent", cg.Component)
 CONF_OUTPUT_GDO = "output_gdo_pin"
 CONF_INPUT_GDO = "input_gdo_pin"
 CONF_SECPLUS_GDO_ID = "secplus_gdo_id"
-GDOLIB_REPOSITORY = "https://github.com/CircuitSetup/gdolib#v1.4.2"
+GDOLIB_REPOSITORY = "https://github.com/CircuitSetup/gdolib#9ff3508f9ee8408adeab87c853988610bc298cc2"
 
 GDO_RESERVED_IDS = frozenset(
     {

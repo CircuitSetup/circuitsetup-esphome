@@ -50,7 +50,7 @@ substitutions:
   name: circuitsetup-gdo
   friendly_name: Garage Door Opener
   project_name: circuitsetup.gdo-dry-contact
-  project_version: "1.2"
+  project_version: "1.3"
   garage_door_cover_name: Garage Door
   garage_temp_name: Garage Temp
   garage_humidity_name: Garage Humidity
@@ -181,8 +181,5 @@ api:
   # Recommended for Home Assistant 2026.2+:
   # encryption:
   #   key: !secret api_encryption_key
-
-esp32_improv:
-  authorizer: none
 
 web_server:

@@ -23,6 +23,7 @@
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 #include "inttypes.h"
+#include "esp_timer.h"
 
 namespace esphome {
 namespace secplus_gdo {
@@ -37,13 +38,16 @@ namespace secplus_gdo {
         switch (event) {
         case GDO_CB_EVENT_SYNCED: {
             const bool has_opener_status = status->door != GDO_DOOR_STATE_UNKNOWN;
+            // A delayed first sync event may already contain an expired door report.
+            if (status->synced || !has_opener_status) {
+                gdo->reset_diagnostic_resync_state();
+            } else {
+                gdo->schedule_diagnostic_data_resync();
+            }
             const bool effective_synced = gdo->has_opener_connection(*status);
             ESP_LOGI(TAG, "Synced: %s, gdolib diagnostic sync: %s, protocol: %s",
                      effective_synced ? "true" : "false", status->synced ? "complete" : "incomplete",
                      gdo_protocol_type_to_string(status->protocol));
-            if (status->synced || !has_opener_status) {
-                gdo->reset_diagnostic_resync_state();
-            }
             if (status->protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
                 ESP_LOGI(TAG, "Client ID: %" PRIu32 ", Rolling code: %" PRIu32, status->client_id, status->rolling_code);
                 if (status->synced) {
@@ -54,9 +58,7 @@ namespace secplus_gdo {
             }
 
             if (!status->synced) {
-                if (has_opener_status) {
-                    gdo->schedule_diagnostic_data_resync();
-                } else {
+                if (!has_opener_status && (status->protocol == 0 || status->protocol == GDO_PROTOCOL_SEC_PLUS_V2)) {
                     bool rolling_code_search_advanced = false;
                     const auto next_rolling_code =
                         gdo->next_rolling_code_search_value(status->rolling_code, &rolling_code_search_advanced);
@@ -89,7 +91,8 @@ namespace secplus_gdo {
             gdo->set_lock_state(status->lock);
             break;
         case GDO_CB_EVENT_DOOR_POSITION: {
-            const float position = static_cast<float>(10000 - status->door_position) / 10000.0f;
+            const float position = status->door_position < 0 ? -1.0f :
+                static_cast<float>(10000 - status->door_position) / 10000.0f;
             gdo->set_door_state(status->door, position);
             if (status->door != GDO_DOOR_STATE_OPENING && status->door != GDO_DOOR_STATE_CLOSING) {
                 gdo->set_motor_state(GDO_MOTOR_STATE_OFF);
@@ -191,14 +194,12 @@ namespace secplus_gdo {
     }
 
     void GDOComponent::observe_door_state_(const gdo_status_t &status) {
-        // A changed door state comes from the opener. Timed position estimates keep the same state.
-        if (this->status_.door != status.door) {
-            this->status_.door = status.door;
+        this->status_.door = status.door;
+        if (this->diagnostic_status_ms_ != status.last_status_ms) {
+            this->diagnostic_status_ms_ = status.last_status_ms;
             if (!status.synced && this->diagnostic_retry_count_ != 0 && status.door != GDO_DOOR_STATE_UNKNOWN) {
                 this->arm_diagnostic_status_expiry_();
-                if (!this->is_sync_state()) {
-                    this->set_sync_state(true);
-                }
+                this->set_sync_state(this->has_opener_connection(status));
             }
         }
     }
@@ -259,7 +260,8 @@ namespace secplus_gdo {
                 this->set_rolling_code(status.rolling_code);
             }
         }
-        this->set_door_state(status.door, static_cast<float>(10000 - status.door_position) / 10000.0f);
+        this->set_door_state(status.door, status.door_position < 0 ? -1.0f :
+                             static_cast<float>(10000 - status.door_position) / 10000.0f);
         this->set_light_state(status.light);
         this->set_lock_state(status.lock);
         this->set_obstruction(status.obstruction);
@@ -681,6 +683,10 @@ namespace secplus_gdo {
 
         if (this->diagnostic_retry_count_ == 0) {
             ESP_LOGI(TAG, "Opener status received, retrying incomplete diagnostics on the current connection");
+            gdo_status_t status{};
+            if (gdo_get_status(&status) == ESP_OK) {
+                this->diagnostic_status_ms_ = status.last_status_ms;
+            }
             this->arm_diagnostic_status_expiry_();
         }
 
@@ -696,8 +702,11 @@ namespace secplus_gdo {
     void GDOComponent::retry_diagnostic_data_() {
         this->diagnostic_retry_pending_ = false;
         gdo_status_t status{};
-        if (!this->started_ || gdo_get_status(&status) != ESP_OK || status.synced ||
-            status.door == GDO_DOOR_STATE_UNKNOWN) {
+        if (!this->started_ || gdo_get_status(&status) != ESP_OK) {
+            return;
+        }
+        this->observe_door_state_(status);
+        if (status.synced || status.door == GDO_DOOR_STATE_UNKNOWN) {
             return;
         }
 
@@ -734,14 +743,23 @@ namespace secplus_gdo {
     }
 
     void GDOComponent::arm_diagnostic_status_expiry_() {
-        this->diagnostic_status_expired_ = false;
-        this->set_timeout("diagnostic_status_expiry", DIAGNOSTIC_COOLDOWN_MS, [this]() {
+        const auto now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+        const uint32_t age = now - this->diagnostic_status_ms_;
+        this->diagnostic_status_expired_ = age >= DIAGNOSTIC_COOLDOWN_MS;
+        const uint32_t delay = this->diagnostic_status_expired_ ? DIAGNOSTIC_COOLDOWN_MS
+                                                               : DIAGNOSTIC_COOLDOWN_MS - age;
+        this->set_timeout("diagnostic_status_expiry", delay, [this]() {
             gdo_status_t status{};
             if (this->started_ && gdo_get_status(&status) == ESP_OK && !status.synced) {
-                // gdolib's normal heartbeat only runs after full sync. Cached door state can outlive the link.
-                this->diagnostic_status_expired_ = true;
-                this->set_sync_state(false);
-                ESP_LOGW(TAG, "Opener connection unconfirmed. Diagnostic retries wait for a stationary door.");
+                const bool received_status = status.last_status_ms != this->diagnostic_status_ms_;
+                this->diagnostic_status_ms_ = status.last_status_ms;
+                // Identical received statuses may not produce a callback; estimates do not update this timestamp.
+                this->arm_diagnostic_status_expiry_();
+                if (!received_status) this->diagnostic_status_expired_ = true;
+                this->set_sync_state(this->has_opener_connection(status));
+                if (this->diagnostic_status_expired_) {
+                    ESP_LOGW(TAG, "Opener connection unconfirmed. Diagnostic retries wait for a stationary door.");
+                }
             }
         });
     }

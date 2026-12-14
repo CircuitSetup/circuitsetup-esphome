@@ -42,6 +42,7 @@ struct gdo_status_t {
     bool synced = false;
     uint16_t openings = 0, open_ms = 0, close_ms = 0;
     int32_t door_position = 0;
+    uint32_t last_status_ms = 0;
     uint32_t client_id = 0, rolling_code = 0;
 };
 gdo_status_t driver;
@@ -96,12 +97,15 @@ public:
     void remember_rolling_code_(uint32_t) {}
     void sync_toggle_only_() {}
     void start_if_ready_() {}
-    void set_timeout(const char *, uint32_t, std::function<void()>) {}
+    std::map<std::string, std::function<void()>> timers;
+    void set_timeout(const char *name, uint32_t, std::function<void()> fn) { timers[name] = fn; }
+    // NOTIFY_COVER
     void set_interval(const char *, uint32_t, std::function<void()>) {}
     void reset_diagnostic_resync_state() {}
     void arm_diagnostic_status_expiry_() { diagnostic_status_expired_ = false; }
     uint8_t diagnostic_retry_count_ = 0;
     bool diagnostic_status_expired_ = false;
+    uint32_t diagnostic_status_ms_ = 0;
     bool is_sync_state() const { return status_.synced; }
     // CONNECTION_CHECK
     void set_protocol_state(int value) { states["protocol"] = value; }
@@ -144,7 +148,17 @@ int main(int argc, char **argv) {
     gdo.pump();
     gdo.defer_calls = 0;
     const std::string scenario = argv[1];
-    if (scenario == "snapshots") {
+    if (scenario == "unknown_position") {
+        driver.door_position = -1;
+        assert(gdo.republish_status_());
+        assert(gdo.states["position"] == -1.0);
+    } else if (scenario == "origin_timeout") {
+        gdo.notify_cover_command();
+        assert(gdo.cover_triggered_);
+        gdo.timers.at("cover_command_origin")();
+        gdo.set_motor_state(GDO_MOTOR_STATE_ON);
+        assert(gdo.wireless_remote.activations == 1);
+    } else if (scenario == "snapshots") {
         auto status = driver;
         callback_context = true;
         gdo_event_handler(nullptr, GDO_CB_EVENT_LIGHT, &gdo);
@@ -164,6 +178,7 @@ int main(int argc, char **argv) {
         gdo.diagnostic_status_expired_ = true;
         gdo.status_.door = 1;
         driver.door = 2;
+        driver.last_status_ms = 1;
         assert(gdo.republish_status_());
         assert(gdo.is_sync_state() && gdo.status_.door == driver.door);
         gdo.diagnostic_status_expired_ = true;
@@ -283,6 +298,7 @@ class EventQueueTests(unittest.TestCase):
         declarations = header[header.index("    struct GDOEvent"):header.index("    class GDOComponent")]
         members = header[header.index("        GDOEvent event_slots_"):header.index("        gdo_status_t      status_")]
         harness = STUBS + declarations + COMPONENT + members + "};\n"
+        harness = harness.replace("// NOTIFY_COVER", method(header, "void notify_cover_command("))
         harness = harness.replace("// CONNECTION_CHECK", method(header, "bool has_opener_connection("))
         harness += "void process_gdo_event(const gdo_status_t *, gdo_cb_event_t, GDOComponent *);\n"
         harness += method(source, "static void gdo_event_handler(")
@@ -332,13 +348,19 @@ class EventQueueTests(unittest.TestCase):
             with self.subTest(scenario=scenario):
                 subprocess.run([str(self.executable), scenario], check=True)
 
+    def test_unknown_position_survives_overflow_refresh(self):
+        subprocess.run([str(self.executable), "unknown_position"], check=True)
+
+    def test_local_command_attribution_expires_before_later_remote_motion(self):
+        subprocess.run([str(self.executable), "origin_timeout"], check=True)
+
     def test_unrelated_overflow_retains_attribution_for_a_pending_command(self):
         subprocess.run([str(self.executable), "motor_pending"], check=True)
 
     def test_overflow_does_not_persist_a_tentative_auto_protocol(self):
         subprocess.run([str(self.executable), "auto_probe"], check=True)
 
-    def test_overflow_renews_partial_connection_only_on_a_door_state_change(self):
+    def test_overflow_renews_partial_connection_only_on_fresh_received_status(self):
         subprocess.run([str(self.executable), "partial_door_refresh"], check=True)
 
 

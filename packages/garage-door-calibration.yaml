@@ -40,6 +40,7 @@ text_sensor:
         case 1: return std::string("Opening: press Calibrate Travel Times when fully open");
         case 2: return std::string("Closing warning: keep the doorway clear");
         case 3: return std::string("Closing: waiting for the closed sensor");
+        case -2: return std::string("Storage failure: saved calibration may return after restart; close the door and retry");
         case -1: return std::string("Calibration canceled or failed: close the door and retry");
         default: return std::string(id(dry_contact_calibrated).state ? "Calibrated" : "Not calibrated");
       }
@@ -94,11 +95,15 @@ button:
           id(dry_contact_calibration_phase) = 1;
           id(dry_contact_travel_times) = {0, 0};
           id(dry_contact_calibrated).publish_state(false);
-          // Flush the invalidated pair before moving so a restart cannot restore a half-finished calibration.
-          if (!id(dry_contact_calibration_storage).save(&id(dry_contact_travel_times)) ||
-              !global_preferences->sync()) {
-            id(dry_contact_calibration_phase) = -1;
-            ESP_LOGW("dry_contact", "Calibration could not be saved; movement remains disabled.");
+          // Retry a transient write failure; movement requires durable invalidation.
+          bool invalidated = false;
+          for (int attempt = 0; attempt < 2 && !invalidated; ++attempt) {
+            invalidated = id(dry_contact_calibration_storage).save(&id(dry_contact_travel_times)) &&
+                          global_preferences->sync();
+          }
+          if (!invalidated) {
+            id(dry_contact_calibration_phase) = -2;
+            ESP_LOGW("dry_contact", "Calibration invalidation failed; movement disabled until retry. Saved calibration may return after restart.");
             return;
           }
           if (id(dry_contact_calibration_phase) != 1) return;
