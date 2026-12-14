@@ -66,6 +66,7 @@ class DryContactConfigTests(unittest.TestCase):
         config = local_config(self.directory.name)
         self.assertIsNotNone(config)
         sensor = entity(config, "binary_sensor", "garage_door_input")
+        self.assertTrue(sensor.get("trigger_on_initial_state", False))
         self.assertEqual(sensor["pin"]["number"], 5)
         self.assertTrue(sensor["pin"]["mode"]["input"])
         self.assertTrue(sensor["pin"]["mode"]["pullup"])
@@ -138,10 +139,13 @@ class DryContactConfigTests(unittest.TestCase):
                 self.assertRegex(source, sensor_pin + r"->set_flags\(\(gpio::Flags::FLAG_INPUT \| gpio::Flags::FLAG_PULLUP\)\);")
                 self.assertRegex(source, relay_pin + r"->set_flags\(gpio::Flags::FLAG_OUTPUT\);")
                 self.assertNotRegex(source, relay_pin + r"->set_inverted\(true\);")
-                self.assertRegex(source, r"garage_door_opener_button->set_duration\(300\);")
-                self.assertRegex(source, r"garage_door_opener_button->set_output\(garage_door_opener_output\);")
-                self.assertRegex(source, r"(?s)->set_on_delay\(\[\]\(\) -> uint32_t \{\s*return 200;")
-                self.assertRegex(source, r"(?s)->set_off_delay\(\[\]\(\) -> uint32_t \{\s*return 200;")
+                # New ESPHome versions emit direct button/filter functions instead of classes.
+                if "press_output_button(" in CORE.cpp_global_section + source:
+                    self.assertRegex(CORE.cpp_global_section + source, r"press_output_button\([^;]*garage_door_opener_output, 300\)")
+                else:
+                    self.assertRegex(source, r"garage_door_opener_button->set_duration\(300\);")
+                    self.assertRegex(source, r"garage_door_opener_button->set_output\(garage_door_opener_output\);")
+                # Debounce timing is exercised by the native GPIO process test below.
 
     @unittest.skipUnless(shutil.which("g++"), "g++ is required for the auxiliary GPIO process test")
     def test_sensor_filter_and_momentary_output_process(self):
@@ -155,7 +159,7 @@ class DryContactConfigTests(unittest.TestCase):
                 cpp = Path(self.directory.name) / "auxiliary.cpp"
                 executable = Path(self.directory.name) / "auxiliary"
                 cpp.write_text(source, encoding="utf-8")
-                subprocess.run(["g++", "-std=c++17", str(cpp), "-o", str(executable)], check=True)
+                subprocess.run(["g++", "-std=c++20", str(cpp), "-o", str(executable)], check=True)
                 subprocess.run([str(executable)], check=True)
 
 

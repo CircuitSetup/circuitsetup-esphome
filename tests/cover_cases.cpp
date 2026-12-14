@@ -3,6 +3,7 @@ using namespace esphome::cover;
 struct Door : GDODoor {
     using GDODoor::control;
     Door(gdo_door_state_t state = GDO_DOOR_STATE_OPEN, float pos = 1.0f) {
+        targets = 0;
         opens = stops = toggles = closes = command_error = status_error = status_reads = 0;
         status = {GDO_DOOR_STATE_OPEN, 0};
         set_sync_state(true);
@@ -189,6 +190,152 @@ int main() {
         check(door.publications == before + 1, "MQTT still suppresses identical position and operation");
     }
 #endif
+    {
+        Door door;
+        bool once = false;
+        door.state_callback = [&]() { if (!once) { once = true; door.control(stop); } };
+        door.control(close);
+        door.fire("pre_close");
+        check(closes == 0, "synchronous Stop cancels warning before timer is armed");
+    }
+    {
+        Door door;
+        int publications = 0;
+        door.state_callback = [&]() { if (++publications == 1) door.control(close); };
+        door.control(close);
+        door.fire("pre_close");
+        check(publications == 1 && closes == 1, "synchronous duplicate Close preserves one warning and one command");
+    }
+    {
+        Door door(GDO_DOOR_STATE_STOPPED, -1.0f);
+        door.control(open);
+        check(opens == 1, "unknown position does not suppress Open");
+    }
+    {
+        Door door(GDO_DOOR_STATE_OPENING, 0.4f);
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.4f);
+        door.set_toggle_only(true);
+        door.control(open);
+        door.set_state(GDO_DOOR_STATE_CLOSING, 0.3f);
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.3f);
+        door.fire("stop_door"); door.fire("open_door");
+        check(toggles == 1, "unexpected stopped feedback cancels corrective toggle sequence");
+    }
+    {
+        Door door(GDO_DOOR_STATE_CLOSED, 0.0f);
+        GDOComponent parent; door.set_parent(&parent);
+        command_error = 1;
+        CoverCall half; half.target = 0.5f; door.control(half);
+        check(parent.notifications == 0, "rejected command does not mask wireless motion");
+    }
+    for (auto motion : {GDO_DOOR_STATE_OPENING, GDO_DOOR_STATE_CLOSING}) {
+        Door door(motion, 0.4f);
+        CoverCall half; half.target = 0.5f; door.control(half);
+        check(stops == 1 && targets == 0, "partial retarget stops before submitting new target");
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.45f);
+        check(targets == 1, "partial retarget resumes after confirmed Stop");
+    }
+    {
+        Door door(GDO_DOOR_STATE_OPENING, 0.4f);
+        CoverCall half; half.target = 0.5f; door.control(half);
+        door.control(stop);
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.45f);
+        check(targets == 0, "user Stop cancels pending retarget");
+    }
+    {
+        Door door(GDO_DOOR_STATE_STOPPED, 1.0f);
+        door.control(open);
+        check(opens == 1, "only a confirmed Open endpoint suppresses Open");
+    }
+    {
+        Door door;
+        door.control(close);
+        CoverCall half; half.target = 0.5f;
+        door.control(half); door.fire("pre_close");
+        check(targets == 1 && closes == 0, "warning retarget replaces its delayed destination");
+    }
+    {
+        Door door(GDO_DOOR_STATE_OPENING, 0.4f);
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.4f);
+        door.set_toggle_only(true); door.control(open);
+        door.set_state(GDO_DOOR_STATE_CLOSING, 0.3f);
+        door.fire("stop_door");
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.3f);
+        door.fire("open_door");
+        check(toggles == 2, "confirmed planned Stop permits corrective toggle");
+    }
+    {
+        Door door(GDO_DOOR_STATE_CLOSED, 0.0f);
+        CoverCall half; half.target = 0.5f; door.control(half);
+        door.set_state(GDO_DOOR_STATE_OPENING, 0.3f);
+        door.control(open);
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.4f);
+        check(opens == 1, "partial move can be retargeted to full Open");
+    }
+    for (auto protocol : {GDO_PROTOCOL_UNKNOWN, GDO_PROTOCOL_SEC_PLUS_V1, GDO_PROTOCOL_SEC_PLUS_V2}) {
+        Door door(GDO_DOOR_STATE_OPENING, 0.4f);
+        door.set_sync_state(false);
+        status.protocol = protocol;
+        door.control(stop);
+        check(stops == (protocol == GDO_PROTOCOL_SEC_PLUS_V2 ? 1 : 0),
+              "stale explicit Stop is allowed only with known V2 protocol");
+        door.control(open);
+        check(opens == 0, "stale Open remains blocked");
+    }
+    {
+        Door door;
+        door.control(close); door.control(close); door.fire("pre_close");
+        check(closes == 1, "duplicate Close preserves warning timer");
+    }
+    {
+        Door door(GDO_DOOR_STATE_OPENING, 0.4f);
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.4f); door.set_toggle_only(true);
+        door.control(open); door.control(open);
+        check(toggles == 1 && door.timers.count("stop_door") && door.timers.count("open_door"),
+              "duplicate Open preserves corrective toggle sequence");
+    }
+    {
+        Door door;
+        door.control(close); command_error = 1; door.fire("pre_close"); command_error = 0;
+        door.control(close); door.fire("pre_close");
+        check(closes == 2, "rejected warned Close can be retried");
+    }
+    {
+        Door door(GDO_DOOR_STATE_CLOSED, 0.0f);
+        door.control(open); door.fire("target_feedback"); door.control(open);
+        check(opens == 2, "unconfirmed start expires duplicate suppression");
+    }
+    {
+        Door door(GDO_DOOR_STATE_CLOSED, 0.0f);
+        door.control(open); door.set_state(GDO_DOOR_STATE_CLOSING, 0.4f); door.control(open);
+        check(stops == 1, "opposing external motion invalidates old target");
+    }
+    {
+        Door door(GDO_DOOR_STATE_STOPPED, -1.0f);
+        check(door.position > 0.0f && door.position < 1.0f, "cold unknown position does not display an endpoint");
+    }
+    {
+        Door door(GDO_DOOR_STATE_OPENING, 0.4f);
+        GDOComponent parent; door.set_parent(&parent); door.control(stop);
+        check(parent.notifications == 0, "Stop does not claim a subsequent motor start");
+    }
+    {
+        Door door(GDO_DOOR_STATE_OPENING, 0.4f);
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.4f); door.set_toggle_only(true);
+        door.control(open); door.set_state(GDO_DOOR_STATE_CLOSING, 0.3f);
+        door.fire("stop_door"); door.set_state(GDO_DOOR_STATE_STOPPED, 0.3f);
+        door.control(open);
+        check(toggles == 1 && door.timers.count("open_door"), "duplicate after planned Stop preserves queued followup");
+        door.fire("open_door");
+        check(toggles == 2, "duplicate after planned Stop preserves one corrective followup");
+    }
+    {
+        Door door(GDO_DOOR_STATE_OPENING, 0.4f);
+        door.set_state(GDO_DOOR_STATE_STOPPED, 0.4f); door.set_toggle_only(true);
+        door.control(open); command_error = 1; door.fire("stop_door"); command_error = 0;
+        door.control(open);
+        check(toggles == 2, "failed corrective Stop does not suppress retry");
+    }
     std::cout << failures << " cover behavior failures\n";
     return failures ? 1 : 0;
 }

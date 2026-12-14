@@ -96,7 +96,7 @@ class Component {
 struct GPIOPin {
   int number; bool value = false; unsigned high_writes = 0;
   explicit GPIOPin(int number) : number(number) {}
-  void setup() {} bool digital_read() { return value; }
+  void setup() {} bool is_held() { return false; } bool digital_read() { return value; }
   void digital_write(bool state) { value = state; if (state) ++high_writes; }
 };
 namespace button { class Button { public: void press() { press_action(); } protected: virtual void press_action() = 0; }; }
@@ -137,14 +137,25 @@ def build_harness(config, esphome_root):
     button = next(item for item in config["button"] if str(item.get("id")) == "garage_door_opener_button")
     components = esphome_root / "components"
     result = STUBS
+    modern_button = "void press_output_button(" in (components / "output/button/output_button.cpp").read_text()
+    modern_filter = "delay_output(Filter *" in (components / "binary_sensor/filter.cpp").read_text()
+    if modern_filter:
+        result = '#include "' + str(esphome_root / "core/chain.h") + '"\n' + result
+        result = result.replace("Filter *next_ = nullptr; BinarySensor *parent_ = nullptr;", "ChainLink<Filter,BinarySensor> link_;")
     for filename in ("output/binary_output.h", "gpio/output/gpio_binary_output.h", "output/button/output_button.h"):
         result += without_includes((components / filename).read_text(encoding="utf-8")) + "\n"
-    result += "namespace esphome::output {\n" + method((components / "output/button/output_button.cpp").read_text(), "OutputButton::press_action()")
-    result += "void OutputButton::dump_config() {}\n}\n"
+    if modern_button:
+        result += "namespace esphome::output {\n" + method((components / "output/button/output_button.cpp").read_text(), "void press_output_button(") + "}\n"
+        result += "struct OutputButtonAdapter : esphome::button::Button { esphome::output::BinaryOutput *output; uint32_t duration; void press_action() override { esphome::output::press_output_button(this, output, duration); } };\n"
+    else:
+        result += "namespace esphome::output {\n" + method((components / "output/button/output_button.cpp").read_text(), "OutputButton::press_action()")
+        result += "void OutputButton::dump_config() {}\n}\n"
     filter_source = (components / "binary_sensor/filter.cpp").read_text()
     result += "namespace esphome::binary_sensor {\n"
-    for name in ("Filter::output(bool", "Filter::input(bool", "DelayedOnOffFilter::new_value(bool"):
+    for name in ("Filter::output(bool", "Filter::input(bool", ("delay_output(Filter *" if modern_filter else "DelayedOnOffFilter::new_value(bool")):
         result += method(filter_source, name)
+    if modern_filter:
+        result += "optional<bool> DelayedOnOffFilter::new_value(bool value) {return delay_output(this, value ? on_delay_.delay : off_delay_.delay, value); }\n"
     result += "}\nnamespace esphome::gpio {\n"
     result += method((components / "gpio/binary_sensor/gpio_binary_sensor.cpp").read_text(), "GPIOBinarySensor::loop()")
     result += "void GPIOBinaryOutput::dump_config() {}\n}\n"
@@ -191,4 +202,10 @@ def build_harness(config, esphome_root):
   advance(1); assert(door_position == 0.0f && relay.high_writes == 3);
 }
 """
+    if modern_button:
+        result = result.replace("output::OutputButton button; button.set_output(&output);", "OutputButtonAdapter button; button.output=&output;")
+        result = result.replace(f"button.set_duration({button['duration'].total_milliseconds});", f"button.duration={button['duration'].total_milliseconds};")
+    if modern_filter:
+        for name in ("door", "spare"):
+            result = result.replace(f"{name}_filter.parent_=&{name}_published;", f"{name}_filter.link_.set_owner(&{name}_published);")
     return result

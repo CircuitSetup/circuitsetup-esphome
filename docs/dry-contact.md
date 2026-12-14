@@ -77,10 +77,15 @@ Calibrate while watching the door and keeping the doorway clear:
 
 **Stop** cancels calibration and remains available during calibration movement.
 Ordinary Open, Close, and Toggle requests are ignored throughout the calibration
-cycle. Recalibrating clears the old saved times before its first movement. An
-interrupted cycle, failed save, or missing endpoint confirmation keeps normal
-controls locked, including after a restart. To retry, use the wall control to
-return fully closed, then press the calibration button again.
+cycle. Recalibrating clears the old saved times before its first movement, retrying
+once if that write fails. After this invalidation succeeds, an interrupted cycle
+or missing endpoint confirmation keeps normal controls locked, including after a restart. A failed
+final save locks controls and attempts to invalidate the pair again; if that
+rollback also fails, a saved calibration may return after restart. If invalidation
+itself fails twice, no movement starts and controls stay locked for the current boot. The status warns that a saved
+calibration may return after restart: failed storage cannot guarantee a persistent
+lockout. To retry, use the wall control to return fully closed, then press the
+calibration button again.
 
 Each measured direction must take at least 2 seconds and less than 120 seconds.
 After a two-minute timeout the device cancels pending work and reports failure;

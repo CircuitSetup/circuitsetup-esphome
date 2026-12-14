@@ -87,13 +87,15 @@ Keep the doorway clear and watch the door throughout these checks.
 5. Confirm that the displayed state follows the door, **Stop** works during movement, and **Garage Light** controls the opener's light.
 6. Check the opener's safety sensors using the test procedure in its manual, and confirm that the existing wall control and remotes still work.
 
-The Security+ firmware learns and saves opening and closing durations from complete travel cycles. Run a full open-and-close cycle before using partial-position controls. Intermediate positions are estimated from travel time; available feedback depends on the opener.
+The Security+ firmware learns and saves opening and closing durations from complete travel cycles. Run a full open-and-close cycle before using partial-position controls. Intermediate positions are estimated from travel time. If the controller starts with the door stopped between endpoints and no known position, the cover displays **50%** as a placeholder. Use Open or Close to establish an endpoint.
+
+Changing the target while the door is moving sends Stop first. The controller waits up to 10 seconds for the opener to report that it stopped before starting the new move. A downward move still gets the closing warning. Pressing Stop cancels the pending target.
 
 If travel times later need to be relearned, press **Reset door timings**, wait for the GDO to restart and synchronize, then repeat the full cycle.
 
 ![Home Assistant configuration screenshot identifying Reset door timings and the Security+ protocol selector](docs/images/home-assistant-configuration.png)
 
-*Travel-time and protocol settings. Leave the protocol at **auto** for initial setup; the example shows **security+2.0** after detection. The image is cropped to the configuration section.*
+*Travel-time and protocol settings. Leave the protocol at **auto** for initial setup. The selector shows your preference and the logs show the detected protocol. Restart the device to apply a change after detection. If an older firmware saved a detected protocol, select **auto** and restart to restore automatic detection.*
 
 ## Everyday controls
 
@@ -117,7 +119,7 @@ The device also exposes Wi-Fi signal, IP address, uptime, and firmware informati
 
 If the device is managed in **ESPHome Device Builder**, open its configuration, choose **Install**, and select the wireless upload option. Keep the existing API encryption key and OTA password when editing an adopted configuration.
 
-Compiling the supplied packages requires **ESPHome 2026.6.0 or newer**. Updating Home Assistant alone does not update ESPHome Device Builder.
+Compiling the supplied packages requires **ESPHome 2026.10.0 or newer** for Bluetooth provisioning with `improv_ble`. Updating Home Assistant alone does not update ESPHome Device Builder.
 
 The `secplus_gdo` component declares its tested gdolib dependency, so refreshing the component also brings its required library pin into the next build. ESPHome checks remote components for updates once per day by default.
 
@@ -228,11 +230,11 @@ All available substitutions are listed in [the full Security+ configuration](cir
 | Phone connects to the hotspot but no setup page opens | Stay connected even if the phone reports no internet, then open `http://192.168.4.1/` manually. |
 | Home Assistant does not discover the GDO | Confirm it joined Wi-Fi and is reachable from Home Assistant. Add the ESPHome integration manually using the device's IP address. |
 | Device is online but **Synced** is off or the door does not respond | With power disconnected, check the red/signal and white/GND connections to the wall-control terminals. Confirm that Security+ firmware is installed. Start with protocol `auto` and inspect the logs if synchronization still fails. |
-| Security+ reports the door position while diagnostics are incomplete | Leave the controller running. It retries missing openings or paired-device counts on the existing driver. After a minute without full sync or a change in door state, **Synced** turns off. If the last report still shows motion, retries wait for the door and motor to report that they are stationary. |
+| Security+ reports the door position while diagnostics are incomplete | Leave the controller running. It retries missing openings or paired-device counts on the existing driver. **Synced** turns off after a minute without a fresh opener status while diagnostics remain incomplete. Repeated reports of the same door state count. If the last report still shows motion, retries wait for the door and motor to report that they are stationary. |
 | Closing is delayed | The default 5-second audible and visual warning runs before a close command. |
 | Partial opening is inaccurate | Use **Reset door timings**, then run an uninterrupted full open-and-close cycle. |
 | Temperature, motion, battery, or other readings are missing | Temperature/humidity come from the onboard sensor; check logs for sensor errors. Motion, battery, and other opener diagnostics depend on the attached opener and wall panel. |
-| ESPHome rejects `flash_mode` or reports an unsupported version | Update ESPHome Device Builder to **2026.6.0 or newer**, then validate again. |
+| ESPHome rejects `improv_ble` or reports an unsupported version | Update ESPHome Device Builder to **2026.10.0 or newer**, then validate again. |
 | USB installer cannot connect | Use a data-capable cable, select the correct serial port, and close other serial tools. |
 
 Use **Restart** for a normal reboot. **Re-sync** creates a new Security+ client ID and resets its rolling code; **Factory Reset** clears stored device settings. These are recovery actions, so try the wiring and connectivity checks first.

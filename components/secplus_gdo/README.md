@@ -58,7 +58,7 @@ The UART pins must be distinct internal ESP32 GPIO numbers. Pin inversion, custo
 
 ## gdolib Dependency
 
-`secplus_gdo` declares its tested gdolib release in `to_code()` in [`__init__.py`](__init__.py). ESPHome installs that dependency automatically; no YAML `lib_deps` entry is needed.
+`secplus_gdo` pins the tested gdolib revision in [`__init__.py`](__init__.py). The component uses the status timestamp and motion handling in gdolib 1.5.0. ESPHome installs the library automatically. You can omit `lib_deps` from your YAML.
 
 The current pin includes explicit UART RX pull-up initialization, so cold boots do not rely on GPIO state retained after a software restart. No `on_boot` pull-up workaround is needed.
 
@@ -66,9 +66,9 @@ Legacy `gdolib=...` entries in `esphome.platformio_options.lib_deps` are automat
 
 For the first build with this dependency handling, ensure the external component cache has refreshed. You can temporarily set `refresh: 0s` on its `external_components` entry, then restore the normal interval after migrating.
 
-Maintainers must update the Git tag in `GDOLIB_REPOSITORY` in `__init__.py` when adopting a new gdolib release. After ESPHome refreshes the external component, its next build uses the pin from that component. Publishing a gdolib release alone does not change the pin. Remote components have a default refresh interval of one day; see [ESPHome external-component refresh](https://esphome.io/components/external_components/#refresh).
+To adopt a new gdolib revision, update the Git tag or commit in `GDOLIB_REPOSITORY` in `__init__.py`. ESPHome picks up the new pin after it refreshes the external component. The [default refresh interval](https://esphome.io/components/external_components/#refresh) is one day.
 
-The standalone component supports ESPHome `2026.2.0+`; the full CircuitSetup configuration requires `2026.6.0+`.
+The standalone component supports ESPHome `2026.2.0+`. The full CircuitSetup configuration requires `2026.10.0+` for Bluetooth provisioning.
 
 ## Local Development Workflow
 

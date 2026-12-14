@@ -2,7 +2,7 @@ esphome:
   name: $name
   friendly_name: $friendly_name
   name_add_mac_suffix: true
-  min_version: '2026.6.0' # Required for esp32.flash_mode (PR #16920)
+  min_version: '2026.10.0' # First version supporting improv_ble
   project:
     name: $project_name
     version: $project_version
@@ -24,7 +24,7 @@ esp32:
     type: esp-idf
     version: recommended
     sdkconfig_options:
-      CONFIG_LWIP_MAX_SOCKETS: "17"
+      CONFIG_LWIP_MAX_SOCKETS: "19"
 
 substitutions:
   status_led_inverted: "false"

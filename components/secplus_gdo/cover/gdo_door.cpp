@@ -33,6 +33,20 @@ namespace secplus_gdo {
 static const uint32_t CLOSE_WATCHDOG_MS = 10000;
 
 void GDODoor::set_state(gdo_door_state_t state, float position) {
+    const bool terminal = state == GDO_DOOR_STATE_STOPPED || state == GDO_DOOR_STATE_OPEN ||
+                          state == GDO_DOOR_STATE_CLOSED || state == GDO_DOOR_STATE_UNKNOWN;
+    if (terminal && this->toggle_sequence_ &&
+        !(state == GDO_DOOR_STATE_STOPPED && this->sequence_stop_sent_)) {
+        this->cancel_movement_timeouts_();
+    }
+    this->position_known_ = state == GDO_DOOR_STATE_OPEN || state == GDO_DOOR_STATE_CLOSED ||
+                            (position >= 0.0f && position <= 1.0f);
+    if (!this->position_known_) position = this->state_ == GDO_DOOR_STATE_UNKNOWN ? 0.5f : this->position;
+    if (this->active_target_ && (state == GDO_DOOR_STATE_OPENING || state == GDO_DOOR_STATE_CLOSING)) {
+        const bool opening = *this->active_target_ > this->position;
+        if (!this->toggle_sequence_ && opening != (state == GDO_DOOR_STATE_OPENING)) this->active_target_.reset();
+        this->cancel_timeout("target_feedback");
+    }
     if (this->pre_close_active_) {
         // External motion or a completed close supersedes the delayed command.
         if (state == GDO_DOOR_STATE_CLOSING || state == GDO_DOOR_STATE_OPENING ||
@@ -95,10 +109,18 @@ void GDODoor::set_state(gdo_door_state_t state, float position) {
 #endif
 
     this->state_ = state;
+    if (terminal && !this->toggle_sequence_) this->active_target_.reset();
+    if (terminal && state != GDO_DOOR_STATE_STOPPED) this->pending_target_.reset();
+    if (state == GDO_DOOR_STATE_STOPPED && this->pending_target_) {
+        auto call = *this->pending_target_;
+        this->pending_target_.reset();
+        this->control(call);
+        return;
+    }
     this->publish_state(false);
 }
 
-bool GDODoor::send_command_(const char *action, std::function<esp_err_t()> &&command) {
+bool GDODoor::send_command_(const char *action, std::function<esp_err_t()> &&command, bool motion_start) {
     if (!this->synced_) {
         return false;
     }
@@ -107,6 +129,7 @@ bool GDODoor::send_command_(const char *action, std::function<esp_err_t()> &&com
         ESP_LOGE(TAG, "%s failed: %s", action, esp_err_to_name(err));
         return false;
     }
+    if (motion_start && this->parent_) this->parent_->notify_cover_command();
     return true;
 }
 
@@ -138,23 +161,31 @@ bool GDODoor::do_action_after_warning(cover::CoverCall call) {
         return false;
     }
 
+    this->pre_close_active_ = true;
+    if (call.get_position().has_value()) this->active_target_ = *call.get_position();
+    const auto generation = this->command_generation_;
     this->remember_pre_close_state_();
     this->cancel_timeout("close_watchdog");
     // The UI can show Closing without replacing the opener's last state/direction.
     this->current_operation = COVER_OPERATION_CLOSING;
     this->publish_state(false);
 
+    if (!this->pre_close_active_ || generation != this->command_generation_) return false;
     ESP_LOGD(TAG, "WARNING for %" PRIu32 "ms", this->pre_close_duration_);
     if (this->pre_close_start_trigger) {
         this->pre_close_start_trigger->trigger();
     }
 
-    this->set_timeout("pre_close", this->pre_close_duration_, [this, call = std::move(call)]() mutable {
+    if (!this->pre_close_active_ || generation != this->command_generation_) return false;
+    this->set_timeout("pre_close", this->pre_close_duration_, [this, generation, call = std::move(call)]() mutable {
+        if (!this->pre_close_active_ || generation != this->command_generation_) return;
         this->pre_close_active_ = false;
         if (this->pre_close_end_trigger) {
             this->pre_close_end_trigger->trigger();
         }
+        if (generation != this->command_generation_) return;
         if (!this->do_action(call)) {
+            this->active_target_.reset();
             this->restore_pre_close_state_();
         } else {
             this->clear_pre_close_state_();
@@ -162,7 +193,6 @@ bool GDODoor::do_action_after_warning(cover::CoverCall call) {
         }
     });
 
-    this->pre_close_active_ = true;
     return true;
 }
 
@@ -181,19 +211,19 @@ void GDODoor::check_close_started() {
         return;
     }
 
-    float position = status.door_position < 0 ? this->position : (float)(10000 - status.door_position) / 10000.0f;
+    float position = status.door_position < 0 ? -1.0f : (float)(10000 - status.door_position) / 10000.0f;
     ESP_LOGW(TAG, "Opener did not start closing; restoring door state %s", gdo_door_state_to_string(status.door));
     this->set_state(status.door, position);
 }
 
 bool GDODoor::do_action(const cover::CoverCall &call) {
-    if (this->parent_) {
-        this->parent_->notify_cover_command();
+    if (call.get_position().has_value()) {
+        this->set_timeout("target_feedback", 10000, [this]() { this->active_target_.reset(); });
     }
-
     if (call.get_toggle()) {
         ESP_LOGD(TAG, "Sending TOGGLE action");
-        return this->send_command_("door toggle", []() { return gdo_door_toggle(); });
+        return this->send_command_("door toggle", []() { return gdo_door_toggle(); },
+            this->state_ != GDO_DOOR_STATE_OPENING && this->state_ != GDO_DOOR_STATE_CLOSING);
     }
 
     if (!call.get_position().has_value()) {
@@ -209,14 +239,22 @@ bool GDODoor::do_action(const cover::CoverCall &call) {
             }
             if (this->state_ == GDO_DOOR_STATE_STOPPED && this->last_motion_ == COVER_OPERATION_OPENING) {
                 // If the door was stopped while opening, then we need to toggle to stop, then toggle again to open,
+                this->toggle_sequence_ = true;
+                this->sequence_stop_sent_ = false;
                 this->set_timeout("stop_door", 1000, [this]() {
+                    if (!this->toggle_sequence_ || !this->synced_) return;
+                    this->sequence_stop_sent_ = true;
                     const auto err = gdo_door_stop();
                     if (err != ESP_OK) {
                         ESP_LOGE(TAG, "door stop failed: %s", esp_err_to_name(err));
-                        this->cancel_timeout("open_door");
+                        this->active_target_.reset();
+                        this->cancel_movement_timeouts_();
                     }
                 });
-                this->set_timeout("open_door", 2000, []() {
+                this->set_timeout("open_door", 2000, [this]() {
+                    if (!this->toggle_sequence_ || !this->synced_ || !this->sequence_stop_sent_ ||
+                        this->state_ != GDO_DOOR_STATE_STOPPED) return;
+                    this->toggle_sequence_ = false;
                     const auto err = gdo_door_toggle();
                     if (err != ESP_OK) {
                         ESP_LOGE(TAG, "door reopen toggle failed: %s", esp_err_to_name(err));
@@ -238,14 +276,22 @@ bool GDODoor::do_action(const cover::CoverCall &call) {
             }
             if (this->state_ == GDO_DOOR_STATE_STOPPED && this->last_motion_ == COVER_OPERATION_CLOSING) {
                 // If the door was stopped while closing, then we need to toggle to stop, then toggle again to close,
+                this->toggle_sequence_ = true;
+                this->sequence_stop_sent_ = false;
                 this->set_timeout("stop_door", 1000, [this]() {
+                    if (!this->toggle_sequence_ || !this->synced_) return;
+                    this->sequence_stop_sent_ = true;
                     const auto err = gdo_door_stop();
                     if (err != ESP_OK) {
                         ESP_LOGE(TAG, "door stop failed: %s", esp_err_to_name(err));
-                        this->cancel_timeout("close_door");
+                        this->active_target_.reset();
+                        this->cancel_movement_timeouts_();
                     }
                 });
-                this->set_timeout("close_door", 2000, []() {
+                this->set_timeout("close_door", 2000, [this]() {
+                    if (!this->toggle_sequence_ || !this->synced_ || !this->sequence_stop_sent_ ||
+                        this->state_ != GDO_DOOR_STATE_STOPPED) return;
+                    this->toggle_sequence_ = false;
                     const auto err = gdo_door_toggle();
                     if (err != ESP_OK) {
                         ESP_LOGE(TAG, "door reclose toggle failed: %s", esp_err_to_name(err));
@@ -266,19 +312,35 @@ bool GDODoor::do_action(const cover::CoverCall &call) {
 }
 
 void GDODoor::control(const cover::CoverCall &call) {
+    if (!call.get_stop() && !call.get_toggle() && call.get_position().has_value()) {
+        const auto pos = *call.get_position();
+        if ((this->pending_target_ && this->pending_target_->get_position() == call.get_position()) ||
+            (this->active_target_ && *this->active_target_ == pos)) return;
+    }
+    ++this->command_generation_;
+    this->active_target_.reset();
+    this->cancel_timeout("target_feedback");
+    this->pending_target_.reset();
     this->cancel_movement_timeouts_();
+    if (call.get_stop()) {
+        this->cancel_pre_close_warning();
+        gdo_status_t status;
+        const bool can_stop = this->synced_ ||
+            (gdo_get_status(&status) == ESP_OK && status.protocol == GDO_PROTOCOL_SEC_PLUS_V2);
+        if (!can_stop) {
+            this->publish_state(false);
+            return;
+        }
+        const auto err = gdo_door_stop();
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "door stop failed: %s", esp_err_to_name(err));
+            this->publish_state(false);
+        }
+        return;
+    }
     if (!this->synced_) {
         ESP_LOGW(TAG, "Ignoring cover command while opener is not synced");
         this->publish_state(false);
-        return;
-    }
-
-    if (call.get_stop()) {
-        ESP_LOGD(TAG, "Stop command received");
-        this->cancel_pre_close_warning();
-        if (!this->send_command_("door stop", []() { return gdo_door_stop(); })) {
-            this->publish_state(false);
-        }
         return;
     }
 
@@ -307,15 +369,13 @@ void GDODoor::control(const cover::CoverCall &call) {
 
     auto pos = *call.get_position();
     if (this->pre_close_active_) {
-        if (pos < this->position) {
-            ESP_LOGD(TAG, "Door is already closing");
-            this->publish_state(false);
-            return;
-        }
         this->cancel_pre_close_warning();
     }
 
-    if (this->position == pos) {
+    if (this->position_known_ && this->current_operation == COVER_OPERATION_IDLE && this->position == pos &&
+        ((pos != COVER_OPEN && pos != COVER_CLOSED) ||
+         (pos == COVER_OPEN && this->state_ == GDO_DOOR_STATE_OPEN) ||
+         (pos == COVER_CLOSED && this->state_ == GDO_DOOR_STATE_CLOSED))) {
         if (pos == COVER_OPEN) {
             ESP_LOGD(TAG, "Door is already open");
         } else if (pos == COVER_CLOSED) {
@@ -327,20 +387,16 @@ void GDODoor::control(const cover::CoverCall &call) {
         return;
     }
 
-    if ((this->current_operation == COVER_OPERATION_OPENING && pos > this->position) ||
-        (this->current_operation == COVER_OPERATION_CLOSING && pos < this->position)) {
-        ESP_LOGD(TAG, "Door is already moving in target direction; target position: %.0f%%", pos * 100.0f);
-        this->publish_state(false);
-        return;
-    }
-
     if (this->current_operation == COVER_OPERATION_OPENING ||
         this->current_operation == COVER_OPERATION_CLOSING) {
         ESP_LOGD(TAG, "Door is in motion - Sending STOP action");
-        if (!this->send_command_("door stop", []() { return gdo_door_stop(); })) {
+        if (!this->send_command_("door stop", []() { return gdo_door_stop(); }, false)) {
             this->publish_state(false);
             return;
         }
+        this->pending_target_ = call;
+        this->set_timeout("retarget", 10000, [this]() { this->pending_target_.reset(); });
+        return;
     }
 
     bool action_started = false;
@@ -361,18 +417,26 @@ void GDODoor::control(const cover::CoverCall &call) {
         }
     }
 
+    if (action_started) this->active_target_ = pos;
     if (!action_started) {
         this->publish_state(false);
     }
 }
 
 void GDODoor::cancel_movement_timeouts_() {
+    this->toggle_sequence_ = false;
+    this->sequence_stop_sent_ = false;
+    this->cancel_timeout("retarget");
     this->cancel_timeout("stop_door");
     this->cancel_timeout("open_door");
     this->cancel_timeout("close_door");
 }
 
 void GDODoor::cancel_pre_close_warning() {
+    ++this->command_generation_;
+    this->pending_target_.reset();
+    this->active_target_.reset();
+    this->cancel_timeout("target_feedback");
     this->cancel_movement_timeouts_();
     if (!this->pre_close_active_) {
         return;

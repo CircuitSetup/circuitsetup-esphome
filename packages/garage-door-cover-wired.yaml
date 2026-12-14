@@ -19,10 +19,10 @@ binary_sensor:
                       id(dry_contact_calibration_phase) = 0;
                     } else {
                       id(dry_contact_travel_times) = {0, 0};
-                      id(dry_contact_calibration_storage).save(&id(dry_contact_travel_times));
-                      global_preferences->sync();
-                      id(dry_contact_calibration_phase) = -1;
-                      ESP_LOGW("dry_contact", "Calibration could not be saved; movement remains disabled.");
+                      const bool invalidated = id(dry_contact_calibration_storage).save(&id(dry_contact_travel_times)) &&
+                                               global_preferences->sync();
+                      id(dry_contact_calibration_phase) = invalidated ? -1 : -2;
+                      ESP_LOGW("dry_contact", "Calibration save failed; movement disabled. If rollback failed, saved calibration may return after restart.");
                     }
                   } else {
                     id(dry_contact_calibration_phase) = -1;

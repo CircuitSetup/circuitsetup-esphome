@@ -12,6 +12,7 @@ CORE_PACKAGE = Path("packages/core-esp32-s3.yaml")
 SECPLUS_INIT = Path("components/secplus_gdo/__init__.py")
 SECPLUS_COMPONENT = Path("components/secplus_gdo/secplus_gdo.cpp")
 GDO_DOOR_COMPONENT = Path("components/secplus_gdo/cover/gdo_door.cpp")
+GDOLIB_PIN = "gdolib=https://github.com/CircuitSetup/gdolib#9ff3508f9ee8408adeab87c853988610bc298cc2"
 
 
 @pytest.mark.parametrize(
@@ -20,25 +21,25 @@ GDO_DOOR_COMPONENT = Path("components/secplus_gdo/cover/gdo_door.cpp")
         pytest.param(None, None, id="no-yaml-pin"),
         pytest.param([], [], id="empty-list"),
         pytest.param(
-            ["gdolib=https://github.com/CircuitSetup/gdolib#v1.4.1"],
             ["gdolib=https://github.com/CircuitSetup/gdolib#v1.4.2"],
+            [GDOLIB_PIN],
             id="older-pin",
         ),
         pytest.param(
-            ["gdolib=https://github.com/CircuitSetup/gdolib#v1.4.2"],
-            ["gdolib=https://github.com/CircuitSetup/gdolib#v1.4.2"],
+            [GDOLIB_PIN],
+            [GDOLIB_PIN],
             id="matching-pin",
         ),
         pytest.param(
             "gdolib=https://github.com/CircuitSetup/gdolib#v1.3.3",
-            "gdolib=https://github.com/CircuitSetup/gdolib#v1.4.2",
+            GDOLIB_PIN,
             id="scalar-pin",
         ),
         pytest.param("otherlib@1.2.3", "otherlib@1.2.3", id="unrelated-scalar"),
         pytest.param(
             ["otherlib@1.2.3", "gdolib=https://github.com/CircuitSetup/gdolib#v1.3.3",
              "othergdolib=https://example.com/othergdolib#v1.0.0"],
-            ["otherlib@1.2.3", "gdolib=https://github.com/CircuitSetup/gdolib#v1.4.2",
+            ["otherlib@1.2.3", GDOLIB_PIN,
              "othergdolib=https://example.com/othergdolib#v1.0.0"],
             id="preserve-unrelated-libraries",
         ),
@@ -75,10 +76,8 @@ CORE.config = config
 generate_cpp_contents(config)
 assert CORE.config["esphome"]["platformio_options"].get("lib_deps") == json.loads(sys.argv[2])
 assert "gdolib" in CORE.platformio_libraries, "secplus_gdo did not register gdolib"
-assert CORE.platformio_libraries["gdolib"].as_lib_dep == (
-    "gdolib=https://github.com/CircuitSetup/gdolib#v1.4.2"
-)
-""", str(config_path), json.dumps(expected_lib_deps)],
+assert CORE.platformio_libraries["gdolib"].as_lib_dep == sys.argv[3]
+""", str(config_path), json.dumps(expected_lib_deps), GDOLIB_PIN],
         capture_output=True,
         text=True,
         check=False,
@@ -97,6 +96,18 @@ def test_core_package_uses_native_esp32_flash_mode():
 
     assert "  flash_mode: dio" in source
     assert "board_build.flash_mode" not in source
+
+
+def test_shared_gdo_packages_have_socket_capacity_and_one_ble_provisioner():
+    from esphome.yaml_util import load_yaml
+
+    core = load_yaml(CORE_PACKAGE)
+    assert core["esphome"]["min_version"] == "2026.10.0"
+    assert int(core["esp32"]["framework"]["sdkconfig_options"]["CONFIG_LWIP_MAX_SOCKETS"]) >= 19
+    wifi = load_yaml(Path("packages/wifi-esp32.yaml"))
+    assert "improv_ble" in wifi and "esp32_improv" not in wifi
+    for path in Path(".").glob("*.yaml"):
+        assert "esp32_improv" not in load_yaml(path)
 
 
 def test_pre_close_warning_can_be_stopped_directly():

@@ -11,7 +11,7 @@ wifi:
 improv_serial:
 captive_portal:
 
-esp32_improv:
+improv_ble:
   authorizer: none
 
 sensor:

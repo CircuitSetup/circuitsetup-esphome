@@ -19,6 +19,7 @@
 #pragma once
 
 #include <functional>
+#include <optional>
 
 #include "automation.h"
 #include "esphome/components/cover/cover.h"
@@ -76,7 +77,7 @@ using namespace esphome::cover;
     protected:
         void control(const cover::CoverCall &call) override;
         void check_close_started();
-        bool send_command_(const char *action, std::function<esp_err_t()> &&command);
+        bool send_command_(const char *action, std::function<esp_err_t()> &&command, bool motion_start = true);
         void remember_pre_close_state_();
         void restore_pre_close_state_();
         void clear_pre_close_state_();
@@ -86,6 +87,12 @@ using namespace esphome::cover;
         CoverClosingEndTrigger   *pre_close_end_trigger{nullptr};
         uint32_t                  pre_close_duration_{0};
         bool                      pre_close_active_{false};
+        bool                      position_known_{false};
+        bool                      toggle_sequence_{false};
+        bool                      sequence_stop_sent_{false};
+        uint32_t                  command_generation_{0};
+        std::optional<cover::CoverCall> pending_target_;
+        std::optional<float>       active_target_;
         bool                      toggle_only_{false};
         CoverOperation            last_motion_{COVER_OPERATION_IDLE};
         gdo_door_state_t          state_{GDO_DOOR_STATE_UNKNOWN};

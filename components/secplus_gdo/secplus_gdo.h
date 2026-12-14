@@ -69,7 +69,10 @@ namespace secplus_gdo {
         void register_number(GDONumber *num);
         void register_switch(GDOSwitch *sw);
 
-        void notify_cover_command() { this->cover_triggered_ = true; }
+        void notify_cover_command() {
+            this->cover_triggered_ = true;
+            this->set_timeout("cover_command_origin", 10000, [this]() { this->cover_triggered_ = false; });
+        }
 
         void set_motion_state(gdo_motion_state_t state);
         void set_obstruction(gdo_obstruction_state_t state);
@@ -130,7 +133,8 @@ namespace secplus_gdo {
 
         bool is_sync_state() const { return this->status_.synced; }
         bool has_opener_connection(const gdo_status_t &status) const {
-            return status.synced || (status.door != GDO_DOOR_STATE_UNKNOWN && !this->diagnostic_status_expired_);
+            return status.protocol > 0 && status.protocol < GDO_PROTOCOL_MAX &&
+                   (status.synced || (status.door != GDO_DOOR_STATE_UNKNOWN && !this->diagnostic_status_expired_));
         }
         uint32_t next_rolling_code_search_value(uint32_t fallback, bool *advanced = nullptr);
         void schedule_diagnostic_data_resync();
@@ -192,6 +196,7 @@ namespace secplus_gdo {
         bool              diagnostic_status_expired_{false};
         uint8_t           diagnostic_retry_count_{0};
         uint8_t           rolling_code_anchor_retries_remaining_{0};
+        uint32_t          diagnostic_status_ms_{0};
         uint32_t          last_known_rolling_code_{0};
         uint32_t          rolling_code_search_value_{0};
 
