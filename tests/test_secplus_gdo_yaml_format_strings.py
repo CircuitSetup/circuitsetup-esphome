@@ -12,7 +12,7 @@ CORE_PACKAGE = Path("packages/core-esp32-s3.yaml")
 SECPLUS_INIT = Path("components/secplus_gdo/__init__.py")
 SECPLUS_COMPONENT = Path("components/secplus_gdo/secplus_gdo.cpp")
 GDO_DOOR_COMPONENT = Path("components/secplus_gdo/cover/gdo_door.cpp")
-GDOLIB_PIN = "gdolib=https://github.com/CircuitSetup/gdolib#9ff3508f9ee8408adeab87c853988610bc298cc2"
+GDOLIB_PIN = "gdolib=https://github.com/CircuitSetup/gdolib#v1.5.0"
 
 
 @pytest.mark.parametrize(

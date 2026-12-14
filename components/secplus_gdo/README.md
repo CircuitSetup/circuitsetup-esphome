@@ -66,7 +66,7 @@ Legacy `gdolib=...` entries in `esphome.platformio_options.lib_deps` are automat
 
 For the first build with this dependency handling, ensure the external component cache has refreshed. You can temporarily set `refresh: 0s` on its `external_components` entry, then restore the normal interval after migrating.
 
-To adopt a new gdolib revision, update the Git tag or commit in `GDOLIB_REPOSITORY` in `__init__.py`. ESPHome picks up the new pin after it refreshes the external component. The [default refresh interval](https://esphome.io/components/external_components/#refresh) is one day.
+For a firmware release, set `GDOLIB_REPOSITORY` in `__init__.py` to the gdolib release tag matching its `library.json` version, such as `v1.5.0`. The web installer checks the tag text and skips a build pinned to a commit hash. ESPHome picks up the new pin after it refreshes the external component. The [default refresh interval](https://esphome.io/components/external_components/#refresh) is one day.
 
 The standalone component supports ESPHome `2026.2.0+`. The full CircuitSetup configuration requires `2026.10.0+` for Bluetooth provisioning.
 
