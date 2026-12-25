@@ -58,7 +58,7 @@ The UART pins must be distinct internal ESP32 GPIO numbers. Pin inversion, custo
 
 ## gdolib Dependency
 
-`secplus_gdo` pins the tested gdolib revision in [`__init__.py`](__init__.py). The component uses the status timestamp and motion handling in gdolib 1.5.0. ESPHome installs the library automatically. You can omit `lib_deps` from your YAML.
+`secplus_gdo` pins [gdolib v1.5.1](https://github.com/CircuitSetup/gdolib/releases/tag/v1.5.1) in [`__init__.py`](__init__.py). This version keeps UART TX idle during shutdown and clears stale door data before retrying automatic protocol detection. ESPHome installs the library automatically. You can omit `lib_deps` from your YAML.
 
 The current pin includes explicit UART RX pull-up initialization, so cold boots do not rely on GPIO state retained after a software restart. No `on_boot` pull-up workaround is needed.
 
@@ -66,7 +66,7 @@ Legacy `gdolib=...` entries in `esphome.platformio_options.lib_deps` are automat
 
 For the first build with this dependency handling, ensure the external component cache has refreshed. You can temporarily set `refresh: 0s` on its `external_components` entry, then restore the normal interval after migrating.
 
-For a firmware release, set `GDOLIB_REPOSITORY` in `__init__.py` to the gdolib release tag matching its `library.json` version, such as `v1.5.0`. The web installer checks the tag text and skips a build pinned to a commit hash. ESPHome picks up the new pin after it refreshes the external component. The [default refresh interval](https://esphome.io/components/external_components/#refresh) is one day.
+For a firmware release, set `GDOLIB_REPOSITORY` in `__init__.py` to the gdolib release tag matching its `library.json` version, such as `v1.5.1`. The web installer checks the tag text and skips a build pinned to a commit hash. ESPHome picks up the new pin after it refreshes the external component. The [default refresh interval](https://esphome.io/components/external_components/#refresh) is one day.
 
 The standalone component supports ESPHome `2026.2.0+`. The full CircuitSetup configuration requires `2026.10.0+` for Bluetooth provisioning.
 
