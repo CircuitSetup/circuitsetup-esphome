@@ -18,7 +18,14 @@ enum gdo_door_state_t { GDO_DOOR_STATE_UNKNOWN, GDO_DOOR_STATE_OPEN,
     GDO_DOOR_STATE_CLOSED, GDO_DOOR_STATE_STOPPED, GDO_DOOR_STATE_OPENING,
     GDO_DOOR_STATE_CLOSING, GDO_DOOR_STATE_MAX };
 enum { GDO_PROTOCOL_UNKNOWN, GDO_PROTOCOL_SEC_PLUS_V1, GDO_PROTOCOL_SEC_PLUS_V2 };
-struct gdo_status_t { gdo_door_state_t door; int32_t door_position; int protocol = GDO_PROTOCOL_SEC_PLUS_V2; };
+enum gdo_motor_state_t { GDO_MOTOR_STATE_OFF, GDO_MOTOR_STATE_ON, GDO_MOTOR_STATE_MAX };
+struct gdo_status_t {
+    gdo_door_state_t door;
+    int32_t door_position;
+    int protocol = GDO_PROTOCOL_SEC_PLUS_V2;
+    uint16_t close_ms = 0;
+    gdo_motor_state_t motor = GDO_MOTOR_STATE_OFF;
+};
 gdo_status_t status{GDO_DOOR_STATE_OPEN, 0};
 int targets = 0;
 int opens = 0, stops = 0, toggles = 0, closes = 0, command_error = 0, status_error = 0, status_reads = 0;

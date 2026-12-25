@@ -496,11 +496,11 @@ namespace secplus_gdo {
     }
 
     void GDOComponent::release_uart_tx_pin_to_safe_state_() {
-        // Keep the inverted TX stage inactive while gdolib is stopped so the shared wall-control wire does not float.
-        gpio_reset_pin((gpio_num_t) GDO_UART_TX_PIN);
-        gpio_set_direction((gpio_num_t) GDO_UART_TX_PIN, GPIO_MODE_INPUT);
-        gpio_pullup_dis((gpio_num_t) GDO_UART_TX_PIN);
-        gpio_pulldown_en((gpio_num_t) GDO_UART_TX_PIN);
+        // Resetting the pin would briefly pull the inverted TX stage high.
+        const auto tx = (gpio_num_t) GDO_UART_TX_PIN;
+        gpio_set_pull_mode(tx, GPIO_PULLDOWN_ONLY);
+        gpio_set_level(tx, 0);
+        gpio_set_direction(tx, GPIO_MODE_OUTPUT);
     }
 
     void GDOComponent::sync_toggle_only_() {
@@ -803,7 +803,7 @@ namespace secplus_gdo {
 } // namespace secplus_gdo
 } // namespace esphome
 
-// Need to wrap the panic handler to disable the GDO TX pin and pull the output high to
+// Need to wrap the panic handler to disable the GDO TX pin and pull the output low to
 // prevent spuriously triggering the GDO to open when the ESP32 panics.
 // ESPHome 2026.3.0+ provides its own ESP32 crash handler wrapper, so only install the
 // local wrapper when that built-in handler is not in use.
