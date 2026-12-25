@@ -66,7 +66,7 @@ using namespace esphome::cover;
             }
         }
 
-        bool do_action(const cover::CoverCall &call);
+        bool do_action(const cover::CoverCall &call, uint32_t feedback_ms = 10000);
         bool do_action_after_warning(cover::CoverCall call);
         void set_pre_close_warning_duration(uint32_t ms) { this->pre_close_duration_ = ms; }
         void set_toggle_only(bool val) { this->toggle_only_ = val; }

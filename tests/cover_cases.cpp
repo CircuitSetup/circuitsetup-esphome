@@ -39,11 +39,49 @@ int main() {
         door.fire("pre_close");
         check((use_toggle ? toggles : closes) == 1, "close command sent when warning ends");
         check(door.timers.count("close_watchdog") &&
-              door.timers.at("close_watchdog").first == 10000,
-              "watchdog starts ten seconds after sending close or toggle");
+              door.timers.at("close_watchdog").first == 15000,
+              "unmeasured close or toggle allows 15 seconds after the warning");
         door.fire("close_watchdog");
         check(door.current_operation == COVER_OPERATION_IDLE && door.position == 1.0f,
               "refused close restores the actual Open state");
+    }
+    for (int ms : {0, 5587, 11854, 65000}) {
+        Door door;
+        status.close_ms = ms;
+        door.control(close); door.fire("pre_close");
+        check(door.timers.at("close_watchdog").first > 13000 &&
+              door.timers.at("close_watchdog").first >= ms + 5000,
+              "a missed Closing report allows time for Closed, even with stale timings");
+        door.set_state(GDO_DOOR_STATE_CLOSED, 0.0f);
+        const int before = status_reads;
+        door.fire("close_watchdog");
+        check(door.position == COVER_CLOSED && status_reads == before,
+              "watchdog leaves a completed close alone");
+    }
+    {
+        Door door;
+        status.close_ms = 20000;
+        door.control(close); door.fire("pre_close");
+        check(door.timers.at("close_watchdog").first == 25000,
+              "refused close is checked five seconds after measured travel");
+        if (door.timers.at("target_feedback").first <= 13000) door.fire("target_feedback");
+        door.control(close);
+        check(stops == 0 && closes == 1, "duplicate Close during a missed Closing report must not send Stop");
+        door.fire("close_watchdog");
+        check(door.current_operation == COVER_OPERATION_IDLE, "refused close returns to idle");
+        door.set_state(GDO_DOOR_STATE_CLOSED, 0.0f);
+        check(door.position == COVER_CLOSED, "late Closed replaces the watchdog result");
+    }
+    {
+        Door door;
+        status_error = 1;
+        status.close_ms = 20000;
+        door.control(close); door.fire("pre_close");
+        check(door.timers.at("close_watchdog").first == 15000, "missing status uses the minimum delay");
+        status_error = 0;
+        status.motor = GDO_MOTOR_STATE_ON;
+        door.fire("close_watchdog");
+        check(door.current_operation == COVER_OPERATION_CLOSING, "motor activity overrides stale Open");
     }
     for (auto state : {GDO_DOOR_STATE_CLOSING, GDO_DOOR_STATE_UNKNOWN, GDO_DOOR_STATE_MAX}) {
         Door door;
@@ -68,13 +106,6 @@ int main() {
         check(door.current_operation == COVER_OPERATION_IDLE &&
               door.position == (position == -1 ? 1.0f : 0.75f),
               "stopped status converts gdolib position and preserves unknown position");
-    }
-    {
-        Door door;
-        door.control(close); door.fire("pre_close");
-        door.set_state(GDO_DOOR_STATE_CLOSED, 0.0f);
-        door.fire("close_watchdog");
-        check(door.position == 0.0f && status_reads == 0, "watchdog leaves a completed close alone");
     }
     {
         Door door;

@@ -28,9 +28,17 @@
 namespace esphome {
 namespace secplus_gdo {
 
-// How long after sending a close to wait for the opener to report motion before
-// assuming it refused the command (e.g. safety beam blocked).
-static const uint32_t CLOSE_WATCHDOG_MS = 10000;
+// If CLOSING is lost, a real close looks refused until CLOSED arrives. Allow for
+// opener startup and a missing or outdated travel time (konnected-esphome #166).
+static constexpr uint32_t CLOSE_WATCHDOG_MIN_MS = 15000;
+static constexpr uint32_t CLOSE_WATCHDOG_MARGIN_MS = 5000;
+
+static uint32_t close_watchdog_ms() {
+    gdo_status_t status;
+    if (gdo_get_status(&status) != ESP_OK) return CLOSE_WATCHDOG_MIN_MS;
+    const uint32_t ms = status.close_ms + CLOSE_WATCHDOG_MARGIN_MS;
+    return ms > CLOSE_WATCHDOG_MIN_MS ? ms : CLOSE_WATCHDOG_MIN_MS;
+}
 
 void GDODoor::set_state(gdo_door_state_t state, float position) {
     const bool terminal = state == GDO_DOOR_STATE_STOPPED || state == GDO_DOOR_STATE_OPEN ||
@@ -184,12 +192,14 @@ bool GDODoor::do_action_after_warning(cover::CoverCall call) {
             this->pre_close_end_trigger->trigger();
         }
         if (generation != this->command_generation_) return;
-        if (!this->do_action(call)) {
+        // Keep duplicate Close requests from sending Stop while we wait for feedback.
+        const uint32_t watchdog_ms = close_watchdog_ms();
+        if (!this->do_action(call, watchdog_ms)) {
             this->active_target_.reset();
             this->restore_pre_close_state_();
         } else {
             this->clear_pre_close_state_();
-            this->set_timeout("close_watchdog", CLOSE_WATCHDOG_MS, [this]() { this->check_close_started(); });
+            this->set_timeout("close_watchdog", watchdog_ms, [this]() { this->check_close_started(); });
         }
     });
 
@@ -197,9 +207,7 @@ bool GDODoor::do_action_after_warning(cover::CoverCall call) {
 }
 
 // The CLOSING state set before the pre-close warning is optimistic. If the opener refuses
-// the close, its door state never changes, so gdolib sends no door event and nothing would
-// ever revert it -- the cover sits at "Closing" and control() then ignores both Open
-// ("already open") and Close ("already moving"). Re-sync to gdolib's actual state instead.
+// the close, its door state never changes and gdolib sends no door event to restore it.
 void GDODoor::check_close_started() {
     if (this->current_operation != COVER_OPERATION_CLOSING) {
         return; // a real door event already moved us off the optimistic state
@@ -207,7 +215,8 @@ void GDODoor::check_close_started() {
 
     gdo_status_t status;
     if (gdo_get_status(&status) != ESP_OK || status.door == GDO_DOOR_STATE_CLOSING ||
-        status.door == GDO_DOOR_STATE_UNKNOWN || status.door >= GDO_DOOR_STATE_MAX) {
+        status.door == GDO_DOOR_STATE_UNKNOWN || status.door >= GDO_DOOR_STATE_MAX ||
+        status.motor == GDO_MOTOR_STATE_ON) {
         return;
     }
 
@@ -216,9 +225,9 @@ void GDODoor::check_close_started() {
     this->set_state(status.door, position);
 }
 
-bool GDODoor::do_action(const cover::CoverCall &call) {
+bool GDODoor::do_action(const cover::CoverCall &call, uint32_t feedback_ms) {
     if (call.get_position().has_value()) {
-        this->set_timeout("target_feedback", 10000, [this]() { this->active_target_.reset(); });
+        this->set_timeout("target_feedback", feedback_ms, [this]() { this->active_target_.reset(); });
     }
     if (call.get_toggle()) {
         ESP_LOGD(TAG, "Sending TOGGLE action");
