@@ -14,6 +14,7 @@ from dry_contact_runtime import method
 ROOT = Path(__file__).resolve().parents[1]
 
 STUBS = r"""
+#include <algorithm>
 #include <atomic>
 #include <cassert>
 #include <cstdint>
@@ -45,10 +46,10 @@ uint32_t now_ms = 0;
 int64_t esp_timer_get_time() { return static_cast<int64_t>(now_ms) * 1000; }
 gdo_status_t driver;
 unsigned sync_requests = 0, deinitializations = 0, protocol_writes = 0;
-int sync_error = ESP_OK, deinit_error = ESP_OK;
+int sync_error = ESP_OK, deinit_error = ESP_OK, read_error = ESP_OK;
 unsigned counter_writes = 0;
 int gdo_set_rolling_code(uint32_t) { ++counter_writes; return ESP_OK; }
-int gdo_get_status(gdo_status_t *out) { *out = driver; return ESP_OK; }
+int gdo_get_status(gdo_status_t *out) { *out = driver; return read_error; }
 int gdo_deinit() {
     if (deinit_error != ESP_OK) return deinit_error;
     ++deinitializations;
@@ -62,7 +63,7 @@ int gdo_set_protocol(int value) {
     return ESP_OK;
 }
 int gdo_sync() {
-    assert(!driver.synced && driver.protocol == GDO_PROTOCOL_SEC_PLUS_V2);
+    assert(!driver.synced && (driver.protocol == 0 || driver.protocol == GDO_PROTOCOL_SEC_PLUS_V2));
     ++sync_requests;
     return sync_error;
 }
@@ -72,6 +73,7 @@ class GDOComponent {
     bool diagnostic_retry_pending_ = false, diagnostic_status_expired_ = false;
     bool initialized_ = true, started_ = true;
     uint8_t diagnostic_retry_count_ = 0;
+    uint32_t opener_retry_delay_ms_ = 0;
     gdo_status_t status_;
     uint32_t diagnostic_status_ms_ = 0;
     struct Timer { uint32_t delay; std::function<void()> fn; };
@@ -83,7 +85,7 @@ class GDOComponent {
     void set_client_id(uint32_t) {}
     void set_rolling_code(uint32_t) {}
     void set_protocol_state(int) {}
-    uint32_t next_rolling_code_search_value(uint32_t value, bool *) { return value; }
+    void schedule_opener_retry();
     bool is_sync_state() const { return status_.synced; }
     void set_sync_state(bool value) { status_.synced = value; }
     void handle_gdo_event_(const gdo_status_t &, gdo_cb_event_t);
@@ -103,6 +105,11 @@ class GDOComponent {
         timers.erase(name);
         fn();
     }
+    void fire_retry(uint32_t delay) {
+        assert(timers.size() == 1 && timers.begin()->second.delay == delay);
+        auto name = timers.begin()->first;
+        fire(name.c_str());
+    }
     void release_uart_tx_pin_to_safe_state_() {}
 };
 void process_gdo_event(const gdo_status_t *, gdo_cb_event_t, GDOComponent *) {}
@@ -113,6 +120,67 @@ int main(int argc, char **argv) {
     assert(argc == 2);
     const std::string scenario = argv[1];
     GDOComponent component;
+    if (scenario == "silent" || scenario == "auto_silent") {
+        if (scenario == "auto_silent") driver.protocol = 0;
+        driver.door = GDO_DOOR_STATE_UNKNOWN;
+        component.set_sync_state(true);
+        unsigned attempts = 0;
+        for (auto delay : {1000, 2000, 4000, 8000, 16000, 32000, 60000, 60000}) {
+            process_sync(&driver, GDO_CB_EVENT_SYNCED, &component);
+            process_sync(&driver, GDO_CB_EVENT_SYNCED, &component);  // Duplicate snapshot during the wait.
+            assert(!component.is_sync_state() && sync_requests == attempts);
+            assert(counter_writes == 0 && protocol_writes == 0 && deinitializations == 0);
+            component.fire_retry(delay);
+            ++attempts;
+            assert(sync_requests == attempts);
+        }
+        driver.protocol = GDO_PROTOCOL_SEC_PLUS_V2;
+        driver.door = GDO_DOOR_STATE_CLOSED;
+        driver.synced = true;
+        process_sync(&driver, GDO_CB_EVENT_SYNCED, &component);
+        assert(component.is_sync_state() && component.timers.empty());
+        driver.synced = false;
+        driver.door = GDO_DOOR_STATE_UNKNOWN;
+        process_sync(&driver, GDO_CB_EVENT_SYNCED, &component);
+        component.fire_retry(1000);
+        return 0;
+    }
+    if (scenario == "late_status" || scenario == "late_moving" || scenario == "late_snapshot" ||
+        scenario == "offline_shutdown" || scenario == "offline_start_error" || scenario == "offline_read_error") {
+        driver.door = GDO_DOOR_STATE_UNKNOWN;
+        process_sync(&driver, GDO_CB_EVENT_SYNCED, &component);
+        if (scenario == "offline_shutdown") {
+            component.on_shutdown();
+            assert(component.timers.empty() && !component.started_ && sync_requests == 0);
+            return 0;
+        }
+        if (scenario == "offline_start_error" || scenario == "offline_read_error") {
+            if (scenario == "offline_read_error") read_error = 1;
+            else sync_error = 1;
+            component.fire_retry(1000);
+            sync_error = read_error = ESP_OK;
+            component.fire_retry(2000);
+            assert(sync_requests == (scenario == "offline_read_error" ? 1u : 2u) && counter_writes == 0);
+            return 0;
+        }
+        driver.door = scenario == "late_moving" ? GDO_DOOR_STATE_OPENING : GDO_DOOR_STATE_CLOSED;
+        now_ms = driver.last_status_ms = 500;
+        if (scenario == "late_snapshot") {
+            component.fire_retry(1000);  // Driver received status before the queued callback ran.
+        } else {
+            component.handle_gdo_event_(driver, GDO_CB_EVENT_DOOR_POSITION);
+        }
+        assert(component.is_sync_state() && sync_requests == 0 && counter_writes == 0);
+        assert(component.timers.size() == 2 && component.timers.count("diagnostic_status_expiry"));
+        if (scenario == "late_moving") {
+            component.fire("diagnostic_retry");
+            assert(sync_requests == 0);
+            driver.door = GDO_DOOR_STATE_OPEN;
+        }
+        component.fire("diagnostic_retry");
+        assert(sync_requests == 1);
+        return 0;
+    }
     if (scenario == "stale_first_sync") {
         now_ms = 65000;
         process_sync(&driver, GDO_CB_EVENT_SYNCED, &component);
@@ -274,7 +342,7 @@ class DiagnosticRetryTests(unittest.TestCase):
         stubs = STUBS.replace("// CONSTANTS", constants).replace("// EVENT_TYPES", declarations)
         stubs = stubs.replace("// EVENT_MEMBERS", members)
         stubs = stubs.replace("// CONNECTION_CHECK", method(header, "bool has_opener_connection("))
-        start = source.index("    void GDOComponent::schedule_diagnostic_data_resync()")
+        start = source.index("    void GDOComponent::schedule_opener_retry()")
         end = source.index("    void GDOComponent::set_rolling_code(", start)
         methods = source[start:end]
         for name in ("handle_gdo_event_", "observe_door_state_", "on_shutdown", "reset_event_queue_"):
@@ -288,7 +356,9 @@ class DiagnosticRetryTests(unittest.TestCase):
                         str(harness), "-o", str(cls.executable)], check=True)
 
     def test_diagnostic_recovery(self):
-        for scenario in ("v1_no_counter", "smart_panel_no_counter", "partial", "auto_v2", "auto_v1", "auto_unknown", "auto_missed_callback", "auto_wait",
+        for scenario in ("silent", "auto_silent", "late_status", "late_moving", "late_snapshot",
+                         "offline_shutdown", "offline_start_error", "offline_read_error",
+                         "v1_no_counter", "smart_panel_no_counter", "partial", "auto_v2", "auto_v1", "auto_unknown", "auto_missed_callback", "auto_wait",
                          "opening", "closing", "motor", "stale_first_sync",
                          "expiry", "protocol_unavailable", "fresh_stationary", "retry_fresh_recovery", "stale_callback", "wrap_expiry", "retries", "start_error", "completed", "shutdown", "deinit_error"):
             with self.subTest(scenario=scenario):

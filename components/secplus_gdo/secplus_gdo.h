@@ -136,7 +136,7 @@ namespace secplus_gdo {
             return status.protocol > 0 && status.protocol < GDO_PROTOCOL_MAX &&
                    (status.synced || (status.door != GDO_DOOR_STATE_UNKNOWN && !this->diagnostic_status_expired_));
         }
-        uint32_t next_rolling_code_search_value(uint32_t fallback, bool *advanced = nullptr);
+        void schedule_opener_retry();
         void schedule_diagnostic_data_resync();
         void reset_diagnostic_resync_state();
         void set_sync_state(bool synced);
@@ -147,7 +147,6 @@ namespace secplus_gdo {
         bool republish_status_();
         void reset_event_queue_();
         esp_err_t init_driver_();
-        void remember_rolling_code_(uint32_t num);
         void release_uart_tx_pin_to_safe_state_();
         void retry_diagnostic_data_();
         void arm_diagnostic_status_expiry_();
@@ -190,15 +189,11 @@ namespace secplus_gdo {
         bool              started_{false};
         bool              cover_triggered_{false};
         bool              button_triggered_{false};
-        bool              has_last_known_rolling_code_{false};
-        bool              has_rolling_code_search_value_{false};
         bool              diagnostic_retry_pending_{false};
         bool              diagnostic_status_expired_{false};
         uint8_t           diagnostic_retry_count_{0};
-        uint8_t           rolling_code_anchor_retries_remaining_{0};
+        uint32_t          opener_retry_delay_ms_{0};
         uint32_t          diagnostic_status_ms_{0};
-        uint32_t          last_known_rolling_code_{0};
-        uint32_t          rolling_code_search_value_{0};
 
     }; // GDOComponent
 

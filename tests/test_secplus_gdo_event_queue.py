@@ -94,7 +94,9 @@ public:
     int init_driver_() { initialized_ = true; return ESP_OK; }
     void mark_failed() { assert(false); }
     void release_uart_tx_pin_to_safe_state_() {}
-    void remember_rolling_code_(uint32_t) {}
+    void schedule_diagnostic_data_resync() {}
+    uint32_t opener_retry_delay_ms_ = 0;
+    bool diagnostic_retry_pending_ = false;
     void sync_toggle_only_() {}
     void start_if_ready_() {}
     std::map<std::string, std::function<void()>> timers;
@@ -146,6 +148,8 @@ int main(int argc, char **argv) {
     GDOComponent gdo;
     gdo.setup();
     gdo.pump();
+    assert(gdo.states.count("sync") && gdo.states.at("sync") == 0);
+    gdo.states.clear();
     gdo.defer_calls = 0;
     const std::string scenario = argv[1];
     if (scenario == "unknown_position") {

@@ -119,6 +119,12 @@ To test a different gdolib release or fork, change `GDOLIB_REPOSITORY` in your l
 
 The `select` platform configures the Security+ protocol (`auto`, Security+ 1.0, Security+ 2.0, or Security+ 1.0 with smart panel).
 
+## When the opener is offline
+
+**Synced** reports the opener connection independently of Wi-Fi. It starts off. If automatic detection or Security+ 2.0 gets no door status, the controller keeps listening and waits 1, 2, 4, 8, 16, 32, then 60 seconds between attempts. A door report during the wait lets the controller resume without a reboot. The driver still advances its normal transmit counter. Silence no longer causes extra rolling-code jumps.
+
+ESPHome's native cover can show a default or previous position while **Synced** is off. Require **Synced** to be on before acting on the position, including repeated alerts. For a dashboard that shows the door as unavailable during an outage, use a [Home Assistant template cover](https://www.home-assistant.io/integrations/template/#cover) with availability tied to **Synced** and the source cover's availability.
+
 ## Cover Options
 
 - `secplus_gdo_id`: required parent component ID
