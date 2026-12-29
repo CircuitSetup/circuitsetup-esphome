@@ -41,8 +41,14 @@ static uint32_t close_watchdog_ms() {
 }
 
 void GDODoor::set_state(gdo_door_state_t state, float position) {
+    // A driver snapshot during reconnection can still contain the old position.
+    if (state == GDO_DOOR_STATE_UNKNOWN) {
+        this->position_known_ = false;
+        this->cancel_pre_close_warning();
+        return;
+    }
     const bool terminal = state == GDO_DOOR_STATE_STOPPED || state == GDO_DOOR_STATE_OPEN ||
-                          state == GDO_DOOR_STATE_CLOSED || state == GDO_DOOR_STATE_UNKNOWN;
+                          state == GDO_DOOR_STATE_CLOSED;
     if (terminal && this->toggle_sequence_ &&
         !(state == GDO_DOOR_STATE_STOPPED && this->sequence_stop_sent_)) {
         this->cancel_movement_timeouts_();
@@ -349,7 +355,6 @@ void GDODoor::control(const cover::CoverCall &call) {
     }
     if (!this->synced_) {
         ESP_LOGW(TAG, "Ignoring cover command while opener is not synced");
-        this->publish_state(false);
         return;
     }
 

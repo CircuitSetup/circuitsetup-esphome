@@ -21,8 +21,7 @@ import esphome.codegen as cg
 import esphome.config_validation as cv
 import esphome.final_validate as fv
 from esphome import pins
-from esphome.const import CONF_ESPHOME, CONF_ID, CONF_PLATFORMIO_OPTIONS, __version__ as ESPHOME_VERSION
-from esphome.core import CORE
+from esphome.const import CONF_ESPHOME, CONF_ID, CONF_PLATFORMIO_OPTIONS
 
 DEPENDENCIES = ["esp32", "preferences"]
 
@@ -145,16 +144,11 @@ async def to_code(config):
 
     cg.add_library("gdolib", None, GDOLIB_REPOSITORY)
 
-    if (
-        CORE.is_esp32
-        and CORE.target_framework == "esp-idf"
-        and cv.Version.parse(ESPHOME_VERSION) < cv.Version(2026, 3, 0)
-    ):
-        # secplus_gdo needs to own the panic wrapper on ESP-IDF so the GDO TX pin can
-        # be forced into a safe state before panic output proceeds.
-        cg.add_build_unflag("-Wl,--wrap=esp_panic_handler")
-        cg.add_build_unflag("-DUSE_ESP32_CRASH_HANDLER")
-        cg.add_build_flag("-Wl,--wrap=esp_panic_handler")
+    # Keep the linker entry point for TX protection and call ESPHome's wrapper second.
+    cg.add_build_flag("-Wl,--wrap=esp_panic_handler")
+    cg.add_build_flag("-D__wrap_esp_panic_handler=__esphome_wrap_esp_panic_handler")
 
-    cg.add_define("GDO_UART_TX_PIN", config[CONF_OUTPUT_GDO])
+    tx = config[CONF_OUTPUT_GDO]
+    cg.add_define("GDO_UART_TX_PIN", tx)
+    cg.add_define("GDO_UART_TX_MUX_REG", cg.RawExpression(f"IO_MUX_GPIO{tx}_REG"))
     cg.add_define("GDO_UART_RX_PIN", config[CONF_INPUT_GDO])

@@ -73,7 +73,7 @@ struct GDOComponent {
     int init_driver_() { initialized_ = true; return ESP_OK; }
     void release_uart_tx_pin_to_safe_state_() {}
     void mark_failed() { assert(false); }
-    void remember_rolling_code_(uint32_t) {}
+    void set_sync_state(bool) {}
     void sync_toggle_only_() {}
     void start_if_ready_() {}
     void defer(std::function<void()>) {}

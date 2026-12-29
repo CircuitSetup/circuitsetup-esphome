@@ -124,6 +124,21 @@ int main() {
     CoverCall open; open.target = 1.0f;
     CoverCall stop; stop.stop = true;
     {
+        Door door(GDO_DOOR_STATE_CLOSED, 0.0f);
+        door.set_sync_state(false);
+        const int before = door.publications;
+        door.set_state(GDO_DOOR_STATE_UNKNOWN, 1.0f);
+        door.control(open);
+        door.control(close);
+        door.control(toggle);
+        check(door.publications == before && door.position == 0.0f,
+              "an unknown snapshot or rejected command cannot publish an unconfirmed position");
+        door.set_state(GDO_DOOR_STATE_CLOSED, 0.0f);
+        door.set_sync_state(true);
+        door.fire("pre_close");
+        check(!opens && !closes && !toggles, "reconnection never plays back offline commands");
+    }
+    {
         Door door;
         door.control(close);
         door.control(open);

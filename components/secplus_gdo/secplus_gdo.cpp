@@ -18,10 +18,15 @@
 
 #include "secplus_gdo.h"
 
+#include <algorithm>
+
 #include "driver/gpio.h"
+#include "esp_attr.h"
+#include "esp_private/panic_internal.h"
 #include "esphome/core/defines.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "hal/gpio_ll.h"
 #include "inttypes.h"
 #include "esp_timer.h"
 
@@ -29,7 +34,6 @@ namespace esphome {
 namespace secplus_gdo {
 
     constexpr char TAG[] = "secplus_gdo";
-    constexpr uint8_t ROLLING_CODE_ANCHOR_RETRIES = 3;
     constexpr uint8_t FAST_DIAGNOSTIC_RETRIES = 3;
     constexpr uint32_t DIAGNOSTIC_RETRY_DELAY_MS = 1000;
     constexpr uint32_t DIAGNOSTIC_COOLDOWN_MS = 60000;
@@ -39,10 +43,15 @@ namespace secplus_gdo {
         case GDO_CB_EVENT_SYNCED: {
             const bool has_opener_status = status->door != GDO_DOOR_STATE_UNKNOWN;
             // A delayed first sync event may already contain an expired door report.
-            if (status->synced || !has_opener_status) {
+            if (status->synced) {
                 gdo->reset_diagnostic_resync_state();
-            } else {
+                gdo->set_protocol_state(status->protocol);
+            } else if (has_opener_status) {
                 gdo->schedule_diagnostic_data_resync();
+            } else if (status->protocol == 0 || status->protocol == GDO_PROTOCOL_SEC_PLUS_V2) {
+                gdo->schedule_opener_retry();
+            } else {
+                gdo->reset_diagnostic_resync_state();
             }
             const bool effective_synced = gdo->has_opener_connection(*status);
             ESP_LOGI(TAG, "Synced: %s, gdolib diagnostic sync: %s, protocol: %s",
@@ -55,30 +64,6 @@ namespace secplus_gdo {
                     gdo->set_client_id(status->client_id);
                     gdo->set_rolling_code(status->rolling_code);
                 }
-            }
-
-            if (!status->synced) {
-                if (!has_opener_status && (status->protocol == 0 || status->protocol == GDO_PROTOCOL_SEC_PLUS_V2)) {
-                    bool rolling_code_search_advanced = false;
-                    const auto next_rolling_code =
-                        gdo->next_rolling_code_search_value(status->rolling_code, &rolling_code_search_advanced);
-                    if (gdo_set_rolling_code(next_rolling_code) != ESP_OK) {
-                        ESP_LOGE(TAG, "Failed to set rolling code");
-                    } else {
-                        if (rolling_code_search_advanced) {
-                            ESP_LOGI(TAG, "Rolling code search advanced to %" PRIu32 ", retrying sync",
-                                     next_rolling_code);
-                        } else {
-                            ESP_LOGI(TAG, "Retrying rolling code anchor %" PRIu32, next_rolling_code);
-                        }
-                        const auto err = gdo_sync();
-                        if (err != ESP_OK) {
-                            ESP_LOGE(TAG, "Failed to start resync: %s", esp_err_to_name(err));
-                        }
-                    }
-                }
-            } else {
-                gdo->set_protocol_state(status->protocol);
             }
 
             gdo->set_sync_state(effective_synced);
@@ -191,6 +176,12 @@ namespace secplus_gdo {
             this->observe_door_state_(status);
         }
         process_gdo_event(&status, event, this);
+        // A door report can arrive between probes, with no sync task left to signal completion.
+        if (event == GDO_CB_EVENT_DOOR_POSITION && this->opener_retry_delay_ms_ != 0 &&
+            this->diagnostic_retry_pending_ && !status.synced && status.door != GDO_DOOR_STATE_UNKNOWN) {
+            this->schedule_diagnostic_data_resync();
+            this->set_sync_state(this->has_opener_connection(status));
+        }
     }
 
     void GDOComponent::observe_door_state_(const gdo_status_t &status) {
@@ -377,14 +368,7 @@ namespace secplus_gdo {
             break;
         case GDONumberType::ROLLING_CODE:
             this->rolling_code_ = num;
-            num->set_control_function([this](double value) {
-                const auto rolling_code = static_cast<uint32_t>(value);
-                const auto err = gdo_set_rolling_code(rolling_code);
-                if (err == ESP_OK) {
-                    this->remember_rolling_code_(rolling_code);
-                }
-                return err;
-            });
+            num->set_control_function([](double value) { return gdo_set_rolling_code(static_cast<uint32_t>(value)); });
             break;
         }
     }
@@ -572,10 +556,9 @@ namespace secplus_gdo {
         const auto status_err = gdo_get_status(&this->status_);
         if (status_err != ESP_OK) {
             ESP_LOGW(TAG, "Failed to load initial GDO status: %s", esp_err_to_name(status_err));
-        } else if (this->status_.rolling_code != 0) {
-            this->remember_rolling_code_(this->status_.rolling_code);
         }
 
+        this->set_sync_state(false);
         this->sync_toggle_only_();
         this->defer([this]() { this->start_if_ready_(); });
         this->set_timeout("startup_secplus_status_log", 20000, []() {
@@ -639,44 +622,39 @@ namespace secplus_gdo {
         this->reset_event_queue_();
     }
 
-    void GDOComponent::remember_rolling_code_(uint32_t num) {
-        this->last_known_rolling_code_ = num;
-        this->rolling_code_search_value_ = num;
-        this->has_last_known_rolling_code_ = true;
-        this->has_rolling_code_search_value_ = false;
-        this->rolling_code_anchor_retries_remaining_ = ROLLING_CODE_ANCHOR_RETRIES;
-    }
-
-    uint32_t GDOComponent::next_rolling_code_search_value(uint32_t fallback, bool *advanced) {
-        if (advanced != nullptr) {
-            *advanced = false;
+    void GDOComponent::schedule_opener_retry() {
+        if (!this->started_ || (this->opener_retry_delay_ms_ != 0 && this->diagnostic_retry_pending_)) {
+            return;
         }
-
-        if (!this->has_last_known_rolling_code_) {
-            this->last_known_rolling_code_ = fallback;
-            this->has_last_known_rolling_code_ = true;
-            this->rolling_code_anchor_retries_remaining_ = ROLLING_CODE_ANCHOR_RETRIES;
+        // Silence alone gives no reason to override gdolib's rolling counter.
+        if (this->opener_retry_delay_ms_ == 0) {
+            this->reset_diagnostic_resync_state();
+            ESP_LOGW(TAG, "No opener status, waiting for the opener to respond");
+            this->opener_retry_delay_ms_ = DIAGNOSTIC_RETRY_DELAY_MS;
+        } else {
+            this->opener_retry_delay_ms_ = std::min(this->opener_retry_delay_ms_ * 2, DIAGNOSTIC_COOLDOWN_MS);
         }
-
-        if (this->rolling_code_anchor_retries_remaining_ > 0) {
-            this->rolling_code_search_value_ = this->last_known_rolling_code_;
-            this->has_rolling_code_search_value_ = true;
-            --this->rolling_code_anchor_retries_remaining_;
-            return this->rolling_code_search_value_;
-        }
-
-        const auto base =
-            this->has_rolling_code_search_value_ ? this->rolling_code_search_value_ : this->last_known_rolling_code_;
-        const auto next = base + 100;
-        this->rolling_code_search_value_ = next;
-        this->has_rolling_code_search_value_ = true;
-        if (advanced != nullptr) {
-            *advanced = true;
-        }
-        return next;
+        this->diagnostic_retry_pending_ = true;
+        this->set_timeout("diagnostic_retry", this->opener_retry_delay_ms_, [this]() {
+            if (!this->started_) return;
+            gdo_status_t status{};
+            const bool have_status = gdo_get_status(&status) == ESP_OK;
+            if (have_status && status.synced) {
+                this->reset_diagnostic_resync_state();
+                return;
+            }
+            if (have_status && status.door != GDO_DOOR_STATE_UNKNOWN) {
+                this->handle_gdo_event_(status, GDO_CB_EVENT_DOOR_POSITION);
+                return;
+            }
+            this->diagnostic_retry_pending_ = false;
+            // A failed read or task start has no completion callback.
+            if (!have_status || gdo_sync() != ESP_OK) this->schedule_opener_retry();
+        });
     }
 
     void GDOComponent::schedule_diagnostic_data_resync() {
+        if (this->opener_retry_delay_ms_ != 0) this->reset_diagnostic_resync_state();
         if (!this->started_ || this->diagnostic_retry_pending_) {
             return;
         }
@@ -770,11 +748,10 @@ namespace secplus_gdo {
         this->diagnostic_retry_pending_ = false;
         this->diagnostic_status_expired_ = false;
         this->diagnostic_retry_count_ = 0;
+        this->opener_retry_delay_ms_ = 0;
     }
 
     void GDOComponent::set_rolling_code(uint32_t num) {
-        this->remember_rolling_code_(num);
-
         if (this->rolling_code_ != nullptr) {
             this->rolling_code_->update_state(num);
         }
@@ -803,24 +780,27 @@ namespace secplus_gdo {
 } // namespace secplus_gdo
 } // namespace esphome
 
-// Need to wrap the panic handler to disable the GDO TX pin and pull the output low to
-// prevent spuriously triggering the GDO to open when the ESP32 panics.
-// ESPHome 2026.3.0+ provides its own ESP32 crash handler wrapper, so only install the
-// local wrapper when that built-in handler is not in use.
-#if !defined(USE_ESP32_CRASH_HANDLER)
+// Only ESPHome's wrapper is renamed. This is the linker's panic entry point.
+#undef __wrap_esp_panic_handler
 extern "C" {
-#include "hal/gpio_hal.h"
+void __esphome_wrap_esp_panic_handler(panic_info_t *info);
+void __real_esp_panic_handler(panic_info_t *info);
 
-void __real_esp_panic_handler(void *);
+void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info) {
+    // Pull inverted TX low before releasing it. gpio_ll_pulldown_en reads a flash-resident pin table.
+    auto *gpio = GPIO_LL_GET_HW(0);
+    constexpr auto tx = GDO_UART_TX_PIN;
+    REG_SET_BIT(GDO_UART_TX_MUX_REG, FUN_PD);
+    gpio_ll_pullup_dis(gpio, tx);
+    gpio_ll_output_disable(gpio, tx);
+    gpio_ll_set_output_enable_ctrl(gpio, tx, false, false);
+    gpio_ll_func_sel(gpio, tx, PIN_FUNC_GPIO);
+    gpio_ll_input_enable(gpio, tx);
 
-void __wrap_esp_panic_handler(void *info) {
-    esp_rom_printf("PANIC: DISABLING GDO UART TX PIN!\n");
-    PIN_FUNC_SELECT(GPIO_PIN_MUX_REG[(gpio_num_t) GDO_UART_TX_PIN], PIN_FUNC_GPIO);
-    gpio_set_direction((gpio_num_t) GDO_UART_TX_PIN, GPIO_MODE_INPUT);
-    gpio_pulldown_en((gpio_num_t) GDO_UART_TX_PIN);
-
-    // Call the original panic handler
+#ifdef USE_ESP32_CRASH_HANDLER
+    __esphome_wrap_esp_panic_handler(info);
+#else
     __real_esp_panic_handler(info);
+#endif
 }
 } // extern "C"
-#endif
