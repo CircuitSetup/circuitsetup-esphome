@@ -124,12 +124,6 @@ def test_component_rejects_multiple_driver_instances():
     assert "MULTI_CONF = True" not in source
 
 
-def test_legacy_panic_wrapper_flags_are_version_gated():
-    source = SECPLUS_INIT.read_text(encoding="utf-8")
-
-    assert "cv.Version.parse(ESPHOME_VERSION) < cv.Version(2026, 3, 0)" in source
-
-
 def test_component_requires_esp32_with_esp_idf():
     source = SECPLUS_INIT.read_text(encoding="utf-8")
 

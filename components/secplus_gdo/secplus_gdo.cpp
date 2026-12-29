@@ -19,9 +19,12 @@
 #include "secplus_gdo.h"
 
 #include "driver/gpio.h"
+#include "esp_attr.h"
+#include "esp_private/panic_internal.h"
 #include "esphome/core/defines.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "hal/gpio_ll.h"
 #include "inttypes.h"
 #include "esp_timer.h"
 
@@ -803,24 +806,27 @@ namespace secplus_gdo {
 } // namespace secplus_gdo
 } // namespace esphome
 
-// Need to wrap the panic handler to disable the GDO TX pin and pull the output low to
-// prevent spuriously triggering the GDO to open when the ESP32 panics.
-// ESPHome 2026.3.0+ provides its own ESP32 crash handler wrapper, so only install the
-// local wrapper when that built-in handler is not in use.
-#if !defined(USE_ESP32_CRASH_HANDLER)
+// Only ESPHome's wrapper is renamed. This is the linker's panic entry point.
+#undef __wrap_esp_panic_handler
 extern "C" {
-#include "hal/gpio_hal.h"
+void __esphome_wrap_esp_panic_handler(panic_info_t *info);
+void __real_esp_panic_handler(panic_info_t *info);
 
-void __real_esp_panic_handler(void *);
+void IRAM_ATTR __wrap_esp_panic_handler(panic_info_t *info) {
+    // Pull inverted TX low before releasing it. gpio_ll_pulldown_en reads a flash-resident pin table.
+    auto *gpio = GPIO_LL_GET_HW(0);
+    constexpr auto tx = GDO_UART_TX_PIN;
+    REG_SET_BIT(GDO_UART_TX_MUX_REG, FUN_PD);
+    gpio_ll_pullup_dis(gpio, tx);
+    gpio_ll_output_disable(gpio, tx);
+    gpio_ll_set_output_enable_ctrl(gpio, tx, false, false);
+    gpio_ll_func_sel(gpio, tx, PIN_FUNC_GPIO);
+    gpio_ll_input_enable(gpio, tx);
 
-void __wrap_esp_panic_handler(void *info) {
-    esp_rom_printf("PANIC: DISABLING GDO UART TX PIN!\n");
-    PIN_FUNC_SELECT(GPIO_PIN_MUX_REG[(gpio_num_t) GDO_UART_TX_PIN], PIN_FUNC_GPIO);
-    gpio_set_direction((gpio_num_t) GDO_UART_TX_PIN, GPIO_MODE_INPUT);
-    gpio_pulldown_en((gpio_num_t) GDO_UART_TX_PIN);
-
-    // Call the original panic handler
+#ifdef USE_ESP32_CRASH_HANDLER
+    __esphome_wrap_esp_panic_handler(info);
+#else
     __real_esp_panic_handler(info);
+#endif
 }
 } // extern "C"
-#endif

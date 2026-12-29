@@ -12,6 +12,91 @@ SECPLUS_HEADER = Path("components/secplus_gdo/secplus_gdo.h")
 
 
 @pytest.mark.skipif(not shutil.which("g++"), reason="g++ is required for the host GPIO test")
+@pytest.mark.parametrize("crash_handler", [True, False], ids=["esphome", "legacy"])
+def test_panic_releases_configured_tx_before_forwarding(tmp_path, crash_handler):
+    from esphome.__main__ import generate_cpp_contents
+    from esphome.config import read_config
+    from esphome.core import CORE
+
+    config = tmp_path / "panic.yaml"
+    config.write_text(f"""esphome:
+  name: gdo-panic
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+external_components:
+  - source:
+      type: local
+      path: {SECPLUS_CPP.resolve().parents[1].as_posix()}
+    components: [secplus_gdo]
+secplus_gdo:
+  input_gdo_pin: GPIO2
+  output_gdo_pin: GPIO17
+""", encoding="utf-8")
+    CORE.reset()
+    CORE.config_path = config
+    CORE.config = read_config({})
+    generate_cpp_contents(CORE.config)
+    flags = [flag for flag in CORE.build_flags if "esp_panic_handler" in flag]
+    flags += [d.as_build_flag for d in CORE.defines if d.name.startswith("GDO_UART_TX_")]
+    if crash_handler:
+        flags.append("-DUSE_ESP32_CRASH_HANDLER")
+
+    # Keep the caller separate so the linker actually redirects the panic.
+    (tmp_path / "caller.cpp").write_text(r"""
+#include <cassert>
+extern "C" void esp_panic_handler(void *);
+extern int captures, panics, info;
+int main() {
+    esp_panic_handler(&info);
+    assert(panics == 1);
+#ifdef USE_ESP32_CRASH_HANDLER
+    assert(captures == 1);
+#else
+    assert(captures == 0);
+#endif
+}
+""", encoding="utf-8")
+    wrapper = SECPLUS_CPP.read_text(encoding="utf-8").rsplit("} // namespace esphome", 1)[1]
+    (tmp_path / "panic.cpp").write_text(r"""
+#include <cassert>
+#define IRAM_ATTR
+using panic_info_t = void;
+int captures, panics, info;
+constexpr int PIN_FUNC_GPIO = 1, IO_MUX_GPIO17_REG = 17, FUN_PD = 1 << 7;
+struct Pin { bool up = true, down = false, output = true, peripheral = true, input = false, gpio = false; };
+Pin pins[49];
+#define GPIO_LL_GET_HW(n) pins
+void REG_SET_BIT(int reg, int bit) { pins[reg].down = bit == FUN_PD; }
+void gpio_ll_pullup_dis(Pin *p, int n) { p[n].up = false; }
+void gpio_ll_output_disable(Pin *p, int n) { assert(p[n].down && !p[n].up); p[n].output = false; }
+void gpio_ll_set_output_enable_ctrl(Pin *p, int n, bool peripheral, bool invert) {
+    p[n].peripheral = peripheral || invert;
+}
+void gpio_ll_func_sel(Pin *p, int n, int func) { p[n].gpio = func == PIN_FUNC_GPIO; }
+void gpio_ll_input_enable(Pin *p, int n) { p[n].input = true; }
+void check_tx(void *arg) {
+    const auto &tx = pins[17];
+    assert(arg == &info && tx.gpio && tx.input && !tx.output && !tx.peripheral && !tx.up && tx.down);
+    assert(pins[1].output && !pins[1].gpio);
+}
+extern "C" void esp_panic_handler(void *arg) { check_tx(arg); ++panics; }
+#ifdef USE_ESP32_CRASH_HANDLER
+extern "C" void __real_esp_panic_handler(void *);
+extern "C" void __wrap_esp_panic_handler(void *arg) {
+    check_tx(arg);
+    ++captures;
+    __real_esp_panic_handler(arg);
+}
+#endif
+""" + wrapper, encoding="utf-8")
+    subprocess.run(["g++", "-std=c++17", *flags, "caller.cpp", "panic.cpp", "-o", "panic"],
+                   cwd=tmp_path, check=True)
+    subprocess.run([str(tmp_path / "panic")], check=True)
+
+
+@pytest.mark.skipif(not shutil.which("g++"), reason="g++ is required for the host GPIO test")
 def test_component_keeps_inverted_tx_idle_after_driver_teardown(tmp_path):
     source = SECPLUS_CPP.read_text(encoding="utf-8")
     cpp = tmp_path / "tx.cpp"
